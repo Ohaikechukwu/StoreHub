@@ -259,6 +259,23 @@ async def create_appointment(db: AsyncSession, tenant_id: uuid.UUID, user_id: uu
     db.add(invoice)
     await db.flush()
     appointment.consultation_invoice_id = invoice.id
+    # Consultation revenue enters the ledger at booking, exactly like every
+    # other clinical invoice: Dr patient receivables / Cr service revenue.
+    # Cancellation then reverses the posting through the standard void path.
+    revenue = await account(db, tenant_id, "4100", "Clinical service revenue", "income")
+    receivable = await account(db, tenant_id, "1100", "Patient receivables", "asset")
+    journal = JournalEntry(tenant_id=tenant_id, reference_type="clinical_invoice",
+                           reference_id=invoice.id, description=invoice.description)
+    db.add(journal)
+    await db.flush()
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=receivable.id,
+                       debit=invoice.amount, credit=0))
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id,
+                       debit=0, credit=invoice.amount))
+    db.add(Receivable(tenant_id=tenant_id, reference=f"CL-{invoice.id}",
+                      description=invoice.description, amount=invoice.amount,
+                      source_type="clinical_invoice", source_id=invoice.id,
+                      source_journal_entry_id=journal.id))
     await ensure_pending_service_authorization(
         db, tenant_id=tenant_id, patient_id=patient.id, encounter_id=None,
         service_type="appointment", service_id=appointment.id,

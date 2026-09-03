@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     store_app_version: str = "0.1.0"
     login_max_attempts: int = 5
     login_lockout_minutes: int = 15
+    # Security tokens (password reset, email verification) must never be
+    # disclosed in an HTTP response by default; doing so turns password reset
+    # into an unauthenticated account-takeover on any internet-facing API.
+    # Opt in explicitly for local, loopback-only development.
+    expose_dev_tokens: bool = False
     mfa_encryption_key: str = ""
     tenant_secret_encryption_key: str = ""
     rate_limit_per_minute: int = 60

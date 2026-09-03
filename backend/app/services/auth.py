@@ -5,7 +5,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import hash_password, issue_token_pair, verify_password
@@ -123,6 +123,17 @@ async def get_active_membership(db: AsyncSession, user_id: uuid.UUID, tenant_id:
 async def change_password(db: AsyncSession, user: User, new_password: str) -> None:
     user.password_hash = hash_password(new_password)
     user.password_must_change = False
+    # A password change must evict every existing refresh session: an attacker
+    # who already holds a session should not survive the credential rotation.
+    await revoke_all_sessions(db, user.id)
+
+
+async def revoke_all_sessions(db: AsyncSession, user_id: uuid.UUID) -> int:
+    result = await db.execute(update(AuthSession).where(
+        AuthSession.user_id == user_id,
+        AuthSession.revoked_at.is_(None),
+    ).values(revoked_at=datetime.now(timezone.utc)))
+    return result.rowcount or 0
 
 
 async def issue_authenticated_session(db: AsyncSession, membership: TenantMembership,
@@ -162,6 +173,7 @@ async def revoke_session(db: AsyncSession, session: AuthSession, user_id: uuid.U
 
 
 __all__ = ["authenticate_user", "change_password", "get_active_membership",
-           "issue_authenticated_session", "list_sessions", "revoke_session",
+           "issue_authenticated_session", "list_sessions", "revoke_all_sessions",
+           "revoke_session",
            "rotate_authenticated_session",
            "hash_password", "issue_token_pair", "verify_password"]

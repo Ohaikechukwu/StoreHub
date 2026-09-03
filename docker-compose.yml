@@ -5,8 +5,10 @@ services:
       POSTGRES_DB: superstore
       POSTGRES_USER: superstore
       POSTGRES_PASSWORD: superstore-local-only
+    # Loopback only: the machine is on the public internet via ngrok; the
+    # database must never be reachable from outside the host.
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - superstore-postgres:/var/lib/postgresql/data
     healthcheck:
@@ -14,13 +16,25 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-superstore-local-only}"]
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     volumes:
       - superstore-redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-superstore-local-only} ping | grep PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging: *logging
 
   api:
     build:
@@ -31,12 +45,13 @@ services:
     env_file:
       - ./backend/.env
     environment:
-      ENVIRONMENT: development
+      ENVIRONMENT: production
       DATABASE_URL: postgresql+asyncpg://superstore:superstore-local-only@postgres:5432/superstore
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://:superstore-local-only@redis:6379/0
       AUTO_CREATE_SCHEMA: "false"
-      JWT_SECRET: change-this-compose-secret-before-production
-      PATIENT_PORTAL_PAYMENT_SUCCESS_URL: http://localhost:3000/patient-portal/invoices
+      # JWT_SECRET, MFA/TENANT keys, METRICS_TOKEN etc. come from backend/.env
+      # (env_file). Never hardcode secrets here — this map overrides env_file.
+      PATIENT_PORTAL_PAYMENT_SUCCESS_URL: https://super-store-ui-v1.vercel.app/patient-portal/invoices
       RATE_LIMIT_PER_MINUTE: "300"
       AUTH_RATE_LIMIT_PER_MINUTE: "120"
       SYNC_WORKER_INTERVAL_SECONDS: "5"
@@ -57,7 +72,7 @@ services:
       SENDGRID_FROM_EMAIL: ${SENDGRID_FROM_EMAIL:-}
     command: ["sh", "-c", "python -m app.db.bootstrap && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
       interval: 5s
@@ -67,16 +82,19 @@ services:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+    logging: *logging
 
   sync-worker:
     build:
       context: ./backend
+    env_file:
+      - ./backend/.env
     environment:
-      ENVIRONMENT: development
+      ENVIRONMENT: production
       DATABASE_URL: postgresql+asyncpg://superstore:superstore-local-only@postgres:5432/superstore
+      REDIS_URL: redis://:superstore-local-only@redis:6379/0
       AUTO_CREATE_SCHEMA: "false"
-      JWT_SECRET: change-this-compose-secret-before-production
       SYNC_WORKER_INTERVAL_SECONDS: "5"
       SYNC_WORKER_BATCH_SIZE: "50"
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
@@ -95,6 +113,7 @@ services:
       SENDGRID_FROM_EMAIL: ${SENDGRID_FROM_EMAIL:-}
     command: ["python", "-m", "app.workers.sync_worker"]
     restart: unless-stopped
+    logging: *logging
     depends_on:
       postgres:
         condition: service_healthy
@@ -104,8 +123,10 @@ services:
   communications-worker:
     build:
       context: ./backend
+    env_file:
+      - ./backend/.env
     environment:
-      ENVIRONMENT: development
+      ENVIRONMENT: production
       DATABASE_URL: postgresql+asyncpg://superstore:superstore-local-only@postgres:5432/superstore
       AUTO_CREATE_SCHEMA: "false"
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
@@ -124,6 +145,7 @@ services:
       SENDGRID_FROM_EMAIL: ${SENDGRID_FROM_EMAIL:-}
     command: ["python", "-m", "app.workers.communications"]
     restart: unless-stopped
+    logging: *logging
     depends_on:
       postgres:
         condition: service_healthy
@@ -131,14 +153,17 @@ services:
   maintenance-worker:
     build:
       context: ./backend
+    env_file:
+      - ./backend/.env
     environment:
-      ENVIRONMENT: development
+      ENVIRONMENT: production
       DATABASE_URL: postgresql+asyncpg://superstore:superstore-local-only@postgres:5432/superstore
       AUTO_CREATE_SCHEMA: "false"
       AUDIT_RETENTION_DAYS: "2555"
       MAINTENANCE_INTERVAL_SECONDS: "86400"
     command: ["python", "-m", "app.workers.maintenance"]
     restart: unless-stopped
+    logging: *logging
     depends_on:
       postgres:
         condition: service_healthy

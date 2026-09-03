@@ -292,7 +292,30 @@ def _set_refresh_cookie(response: Response, token: str) -> None:
 
 
 @router.post("/logout")
-async def logout(response: Response):
+async def logout(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    # Signing out must invalidate the server-side session, not just drop the
+    # cookie: a stolen refresh token would otherwise stay usable for the full
+    # refresh-token lifetime. Best-effort — an invalid/absent cookie still
+    # yields a normal signed-out response.
+    refresh_token = request.cookies.get("superstore_refresh")
+    if refresh_token:
+        try:
+            claims = jwt.decode(
+                refresh_token, settings.jwt_secret, algorithms=[settings.jwt_algorithm]
+            )
+            if claims.get("type") == "refresh":
+                session_id = str(claims["sid"])
+                user_id = uuid.UUID(claims["sub"])
+                session = await db.scalar(select(AuthSession).where(
+                    AuthSession.session_id == session_id,
+                    AuthSession.user_id == user_id,
+                    AuthSession.revoked_at.is_(None),
+                ))
+                if session:
+                    session.revoked_at = datetime.now(timezone.utc)
+                    await db.commit()
+        except (JWTError, KeyError, ValueError, TypeError):
+            pass
     secure = settings.refresh_cookie_secure
     if secure is None:
         secure = settings.environment == "production"
@@ -515,7 +538,7 @@ async def request_password_reset(data: PasswordResetRequest, db: AsyncSession = 
     # until an email provider is configured; production returns only the generic status.
     return {
         "status": "if the account exists, reset instructions were queued",
-        "dev_token": token if settings.environment != "production" else None,
+        "dev_token": token if settings.expose_dev_tokens else None,
     }
 
 
@@ -525,6 +548,8 @@ async def confirm_password_reset(data: PasswordResetConfirm, db: AsyncSession = 
     if not user or not user.active:
         raise HTTPException(400, "invalid or expired password reset token")
     await reset_password(db, user, data.new_password)
+    db.add(AuthEvent(user_id=user.id, tenant_id=None, event_type="password_reset_completed",
+                     success=True, ip_address=None, reason=None))
     await db.commit()
     return {"status": "password_reset"}
 
@@ -538,6 +563,8 @@ async def activate_patient_portal(data: PortalActivationConfirm,
         raise HTTPException(400, "invalid or expired patient portal activation link")
     await reset_password(db, user, data.new_password)
     await verify_email(db, user)
+    db.add(AuthEvent(user_id=user.id, tenant_id=None, event_type="patient_portal_activated",
+                     success=True, ip_address=None, reason=None))
     await db.commit()
     return {"status": "patient_portal_activated"}
 
@@ -553,7 +580,7 @@ async def request_email_verification(
     await db.commit()
     return {
         "status": "verification instructions were queued",
-        "dev_token": token if settings.environment != "production" else None,
+        "dev_token": token if settings.expose_dev_tokens else None,
     }
 
 

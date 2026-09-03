@@ -18,6 +18,7 @@ from app.models.inventory import InventoryWriteOff, ProductBatch, StockBalance
 from app.models.licensing import LicensePlan
 from app.models.organization import Branch, Tenant
 from app.models.sales import CashPoint, CashSession, Sale, SaleReturn, SaleReturnLine
+from app.models.store import TaxRate
 from app.models.user import User
 from app.schemas.platform import PlatformTenantSubscriptionUpdate
 from app.services.inventory import adjust_stock, write_off_stock
@@ -288,13 +289,13 @@ async def test_closing_a_pos_returns_a_session_summary_and_releases_the_terminal
     await engine.dispose()
 
 
-@pytest.mark.parametrize("role", ["admin", "platform_super_admin"])
+@pytest.mark.parametrize("role", ["owner", "admin", "platform_super_admin"])
 def test_admin_roles_are_allowed_to_void_receipts(role: str):
     actor = CurrentActor(uuid.uuid4(), uuid.uuid4(), role, set(), {}, {})
     assert assert_receipt_void_admin(actor) is None
 
 
-@pytest.mark.parametrize("role", ["owner", "cashier", "store_manager"])
+@pytest.mark.parametrize("role", ["cashier", "store_manager"])
 def test_non_admin_roles_cannot_void_receipts(role: str):
     actor = CurrentActor(uuid.uuid4(), uuid.uuid4(), role, set(), {}, {})
     with pytest.raises(HTTPException, match="only an administrator") as error:
@@ -327,10 +328,71 @@ async def test_batch_write_off_reduces_stock_and_posts_balanced_expense_journal(
             AuditEvent.action == "inventory.written_off", AuditEvent.entity_id == str(write_off.id)))
 
         assert write_off.amount == Decimal("20.00")
+        # The fixture received 10 into B-1 and its own 3-unit sale consumed 3
+        # via FEFO, so the write-off of 4 leaves 3 on the batch and balance.
         assert balance.quantity == Decimal("3.000")
-        assert batch.quantity == Decimal("6.000")
+        assert batch.quantity == Decimal("3.000")
         assert sum((line.debit for line in journal_lines), Decimal(0)) == Decimal("20.00")
         assert sum((line.credit for line in journal_lines), Decimal(0)) == Decimal("20.00")
         assert audit_event is not None
         assert audit_event.after_data["amount"] == "20.00"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sale_tax_rate_must_match_an_approved_rate_when_configured():
+    engine, sessions = await make_session()
+    async with sessions() as db:
+        tenant, user, branch, product, cash_session, _sale = await sale_fixture(db)
+        point = await db.scalar(select(CashPoint).where(
+            CashPoint.tenant_id == tenant.id, CashPoint.branch_id == branch.id, CashPoint.number == 1))
+        second_point = CashPoint(tenant_id=tenant.id, branch_id=branch.id, number=99)
+        db.add(second_point)
+        await db.flush()
+
+        # No approved rates configured: the declared rate is accepted as before.
+        tax_session = CashSession(tenant_id=tenant.id, branch_id=branch.id,
+                                  cash_point_id=second_point.id, operator_id=user.id,
+                                  session_number=f"CS-{uuid.uuid4().hex[:12]}", opening_cash=0)
+        db.add(tax_session)
+        await db.flush()
+        legacy = await create_sale(db, tenant.id, {
+            "branch_id": str(branch.id), "cash_session_id": str(tax_session.id),
+            "sold_by_user_id": str(user.id),
+            "lines": [{"product_id": str(product.id), "quantity": "1", "unit_price": "10.00"}],
+            "payments": [{"method": "cash", "amount": "10.50"}],
+            "tax_rate": "5",
+        }, "test-device")
+        legacy_sale = await db.get(Sale, uuid.UUID(legacy["sale_id"]))
+        assert Decimal(legacy_sale.tax_rate) == Decimal("5")
+
+        # Once the tenant approves rates, only those rates may be used.
+        db.add_all([
+            TaxRate(tenant_id=tenant.id, name="VAT", rate=Decimal("7.5"), active=True),
+            TaxRate(tenant_id=tenant.id, name="Zero", rate=Decimal("0"), active=True),
+        ])
+        await db.flush()
+        approved_session = CashSession(tenant_id=tenant.id, branch_id=branch.id,
+                                       cash_point_id=point.id, operator_id=user.id,
+                                       session_number=f"CS-{uuid.uuid4().hex[:12]}", opening_cash=0)
+        db.add(approved_session)
+        await db.flush()
+        with pytest.raises(ValueError, match="not an approved rate"):
+            await create_sale(db, tenant.id, {
+                "branch_id": str(branch.id), "cash_session_id": str(approved_session.id),
+                "sold_by_user_id": str(user.id),
+                "lines": [{"product_id": str(product.id), "quantity": "1", "unit_price": "10.00"}],
+                "payments": [{"method": "cash", "amount": "10.00"}],
+                "tax_rate": "5",
+            }, "test-device")
+        approved = await create_sale(db, tenant.id, {
+            "branch_id": str(branch.id), "cash_session_id": str(approved_session.id),
+            "sold_by_user_id": str(user.id),
+            "lines": [{"product_id": str(product.id), "quantity": "1", "unit_price": "10.00"}],
+            "payments": [{"method": "cash", "amount": "10.75"}],
+            "tax_rate": "7.5",
+        }, "test-device")
+        approved_sale = await db.get(Sale, uuid.UUID(approved["sale_id"]))
+        assert Decimal(approved_sale.tax_rate) == Decimal("7.5")
+        assert Decimal(approved_sale.tax_amount) == Decimal("0.75")
     await engine.dispose()

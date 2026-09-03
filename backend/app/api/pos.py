@@ -64,7 +64,7 @@ def return_number(return_id: uuid.UUID) -> str:
 
 def assert_receipt_void_admin(actor: CurrentActor) -> None:
     """Only administrators may reverse an issued receipt."""
-    if actor.role not in {"admin", "platform_admin", "platform_super_admin"}:
+    if actor.role not in {"owner", "admin", "platform_admin", "platform_super_admin"}:
         raise HTTPException(403, "only an administrator can void receipts")
 
 
@@ -749,7 +749,7 @@ async def list_return_receipts(branch_id: uuid.UUID | None = None, limit: int = 
     records = (await db.scalars(statement.order_by(SaleReturn.created_at.desc()).limit(limit))).all()
     receipts = [await return_receipt(db, record) for record in records]
     for receipt in receipts:
-        receipt["can_void"] = actor.role in {"admin", "platform_admin", "platform_super_admin"} and receipt["status"] == "posted"
+        receipt["can_void"] = actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"} and receipt["status"] == "posted"
     return receipts
 
 
@@ -763,7 +763,7 @@ async def get_return_receipt(return_id: uuid.UUID, actor: CurrentActor = Depends
         raise HTTPException(404, "return receipt not found")
     assert_branch_access(actor, record.branch_id)
     receipt = await return_receipt(db, record)
-    receipt["can_void"] = actor.role in {"admin", "platform_admin", "platform_super_admin"} and record.status == "posted"
+    receipt["can_void"] = actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"} and record.status == "posted"
     return receipt
 
 
@@ -892,7 +892,7 @@ async def list_sales(branch_id: uuid.UUID | None = None, limit: int = 50,
              "customer_number": customer.customer_number if customer else None,
              "sold_by_name": seller.full_name if seller else "Not recorded",
              "status": sale.status, "subtotal": str(sale.subtotal), "discount": str(sale.discount),
-             "can_void": actor.role in {"admin", "platform_admin", "platform_super_admin"} and sale.status == "posted",
+             "can_void": actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"} and sale.status == "posted",
              "returned_total": return_totals.get(sale.id, "0"),
              "total": str(sale.total), "created_at": sale.created_at.isoformat(),
              "line_count": line_summaries.get(sale.id, (0, "0"))[0],

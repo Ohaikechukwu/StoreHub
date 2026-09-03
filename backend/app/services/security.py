@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.security import SecurityToken
 from app.models.user import User
-from app.services.auth import hash_password
+from app.services.auth import hash_password, revoke_all_sessions
 
 TOKEN_LIFETIMES = {
     "password_reset": timedelta(hours=1),
@@ -52,6 +52,9 @@ async def consume_security_token(db: AsyncSession, token: str, purpose: str) -> 
 async def reset_password(db: AsyncSession, user: User, new_password: str) -> None:
     user.password_hash = hash_password(new_password)
     user.password_must_change = False
+    # A reset proves control of the email, so evict any session the attacker
+    # (or a forgotten-device holder) may still be using.
+    await revoke_all_sessions(db, user.id)
 
 
 async def verify_email(db: AsyncSession, user: User) -> None:

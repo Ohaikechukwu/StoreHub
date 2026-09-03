@@ -22,7 +22,7 @@ from app.models.sales import (
     SaleReturn,
     SaleReturnLine,
 )
-from app.models.store import Customer
+from app.models.store import Customer, TaxRate
 from app.services.accounting import account
 from app.services.audit import audit
 from app.services.common import money
@@ -216,7 +216,7 @@ async def close_cash_session(db: AsyncSession, tenant_id: uuid.UUID, session_id:
                              operator_id: uuid.UUID, closing_cash: Decimal, notes: str | None,
                              device_id: str):
     session = await db.scalar(select(CashSession).where(
-        CashSession.id == session_id, CashSession.tenant_id == tenant_id))
+        CashSession.id == session_id, CashSession.tenant_id == tenant_id).with_for_update())
     if not session or session.operator_id != operator_id or session.status != "open":
         raise ValueError("open cash session not found for operator")
     if closing_cash < 0:
@@ -760,7 +760,16 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
     )
     discount += loyalty_discount
     taxable_amount = money(subtotal - discount)
+    # Tax is a declared tenant policy, not a per-request knob: accept only a
+    # rate the tenant has approved in the tax-rate register. Tenants that have
+    # never configured a rate keep the legacy untaxed/declared-rate behavior.
     tax_rate = Decimal(str(payload.get("tax_rate") or 0))
+    if tax_rate:
+        approved_rates = set((await db.scalars(select(TaxRate.rate).where(
+            TaxRate.tenant_id == tenant_id, TaxRate.active.is_(True)))).all())
+        if approved_rates and tax_rate not in approved_rates:
+            raise ValueError(
+                f"tax rate {tax_rate}% is not an approved rate for this company")
     tax_amount = money(taxable_amount * tax_rate / Decimal("100"))
     total = money(taxable_amount + tax_amount)
     if total < 0:
