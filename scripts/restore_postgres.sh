@@ -12,8 +12,17 @@ if [[ "${CONFIRM_RESTORE:-}" != "YES" ]]; then
   exit 2
 fi
 
-pg_restore --clean --if-exists --no-owner --no-privileges \
-  --host "$DATABASE_HOST" --port "$DATABASE_PORT" \
-  --username "$DATABASE_USER" --dbname "$DATABASE_NAME" "$BACKUP_FILE"
+# Encrypted backups (from backup_postgres.sh) are streamed through GPG;
+# legacy plaintext dumps are restored directly.
+if [[ "$BACKUP_FILE" == *.gpg ]]; then
+  pg_restore --clean --if-exists --no-owner --no-privileges \
+    --host "$DATABASE_HOST" --port "$DATABASE_PORT" \
+    --username "$DATABASE_USER" --dbname "$DATABASE_NAME" \
+    < <(gpg --batch --decrypt "$BACKUP_FILE")
+else
+  pg_restore --clean --if-exists --no-owner --no-privileges \
+    --host "$DATABASE_HOST" --port "$DATABASE_PORT" \
+    --username "$DATABASE_USER" --dbname "$DATABASE_NAME" "$BACKUP_FILE"
+fi
 
 echo "Restored PostgreSQL backup: $BACKUP_FILE"

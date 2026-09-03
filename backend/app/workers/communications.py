@@ -101,9 +101,27 @@ async def process_once(tenant_id: uuid.UUID | None = None) -> dict[str, int]:
 
 
 async def run() -> None:
-    while True:
-        await process_once()
-        await asyncio.sleep(POLL_SECONDS)
+    logger.info("communications worker started")
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signal_name in ("SIGINT", "SIGTERM"):
+        try:
+            import signal
+            loop.add_signal_handler(getattr(signal, signal_name), stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+    while not stop.is_set():
+        try:
+            await process_once()
+        except Exception:
+            # A DB-level failure (connection blip, serialization conflict) must
+            # not kill the loop and strand the whole queue.
+            logger.exception("communications worker batch failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=POLL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+    logger.info("communications worker stopped")
 
 
 if __name__ == "__main__":

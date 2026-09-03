@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete
@@ -10,6 +11,9 @@ from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.audit import AuditEvent
 from app.models.security import AuthEvent, ClinicalAccessEvent
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO)
 
 
 async def prune_events() -> dict[str, int]:
@@ -29,13 +33,26 @@ async def run() -> None:
     The prior ``--once`` mode is retained for cron and release jobs, but a
     deployed Compose stack must not silently omit data-retention maintenance.
     """
-    while True:
+    logger.info("maintenance worker started")
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signal_name in ("SIGINT", "SIGTERM"):
+        try:
+            import signal
+            loop.add_signal_handler(getattr(signal, signal_name), stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+    while not stop.is_set():
         try:
             counts = await prune_events()
-            print({"maintenance": "completed", **counts})
-        except Exception as error:  # pragma: no cover - supervisor retry path
-            print({"maintenance": "failed", "error": str(error)})
-        await asyncio.sleep(settings.maintenance_interval_seconds)
+            logger.info("maintenance completed: %s", counts)
+        except Exception:  # pragma: no cover - supervisor retry path
+            logger.exception("maintenance run failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=settings.maintenance_interval_seconds)
+        except asyncio.TimeoutError:
+            pass
+    logger.info("maintenance worker stopped")
 
 
 def main() -> None:
