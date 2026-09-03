@@ -1,0 +1,95 @@
+import uuid
+from datetime import date
+from decimal import Decimal
+
+from sqlalchemy import Date, ForeignKey, Numeric, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base, UUIDAuditMixin
+
+
+class ProductBatch(UUIDAuditMixin, Base):
+    __tablename__ = "product_batches"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"), index=True)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"), index=True)
+    batch_number: Mapped[str] = mapped_column(String(80))
+    expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3), default=0)
+    unit_cost: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    __table_args__ = (UniqueConstraint("tenant_id", "branch_id", "product_id", "batch_number"),)
+
+
+class StockTransfer(UUIDAuditMixin, Base):
+    __tablename__ = "stock_transfers"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    source_branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"))
+    destination_branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"))
+    status: Mapped[str] = mapped_column(String(20), default="posted")
+    reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+
+class StockTransferLine(UUIDAuditMixin, Base):
+    __tablename__ = "stock_transfer_lines"
+    transfer_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("stock_transfers.id"), index=True)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
+    batch_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
+
+
+class StockCount(UUIDAuditMixin, Base):
+    __tablename__ = "stock_counts"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="posted")
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class StockCountLine(UUIDAuditMixin, Base):
+    __tablename__ = "stock_count_lines"
+    stock_count_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("stock_counts.id"), index=True)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"))
+    expected_quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
+    counted_quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
+    variance: Mapped[Decimal] = mapped_column(Numeric(14, 3))
+
+
+class InventoryWriteOff(UUIDAuditMixin, Base):
+    """A permanently posted expired, damaged, or lost stock write-off."""
+    __tablename__ = "inventory_write_offs"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"), index=True)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"), index=True)
+    batch_number: Mapped[str] = mapped_column(String(80))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
+    unit_cost: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    reason: Mapped[str] = mapped_column(String(240))
+    condition: Mapped[str] = mapped_column(String(30), default="expired")
+    written_off_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+
+
+class StockMovement(UUIDAuditMixin, Base):
+    __tablename__ = "stock_movements"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"), index=True)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"), index=True)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
+    # Preserve the cost used for this movement.  A product's current cost is
+    # mutable, so reports must never reconstruct historic batch movements from
+    # the latest catalogue price.
+    unit_cost: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    movement_type: Mapped[str] = mapped_column(String(30))
+    batch_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    reference_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    reference_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class StockBalance(UUIDAuditMixin, Base):
+    __tablename__ = "stock_balances"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"), index=True)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"), index=True)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3), default=0)
+    __table_args__ = (UniqueConstraint("tenant_id", "branch_id", "product_id"),)

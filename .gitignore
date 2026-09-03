@@ -1,0 +1,35 @@
+backend/.venv/
+backend/venv/
+backend/.env
+backend/*.db
+frontend/node_modules/
+frontend/.next/
+__pycache__/
+*.py[cod]
+data
+
+# Local and production secrets. Commit only deliberately sanitised examples.
+.env
+.env.*
+!**/.env.example
+!**/.env.*.example
+.vercel/
+
+# Deployment/runtime state. Store-node credentials, release descriptors and
+# backups are generated per physical location and must never enter source control.
+deploy/store-node/.env
+deploy/store-node/state/
+deploy/store-node/store-backups/
+store-backups/
+
+# The frontend is an independent repository (Ohaikechukwu/SuperStore_UI-v1,
+# watched by Vercel) with its own history. Track it separately; never nest it.
+frontend/
+
+# Local databases, logs, and service-generated artifacts.
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.db-journal
+*.log
+logs/

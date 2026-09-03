@@ -1,0 +1,891 @@
+import uuid
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.accounting import JournalEntry, JournalLine, Receivable
+from app.models.catalog import Product
+from app.models.inventory import StockBalance, StockMovement
+from app.models.organization import Branch
+from app.models.sales import (
+    CashPoint,
+    CashSession,
+    HeldSale,
+    HeldSaleLine,
+    Payment,
+    Sale,
+    SaleLine,
+    SaleReturn,
+    SaleReturnLine,
+)
+from app.models.store import Customer
+from app.services.accounting import account
+from app.services.audit import audit
+from app.services.common import money
+from app.services.inventory import LOW_STOCK_QUANTITY, adjust_stock, allocate_stock_batches
+from app.services.store import (award_sale_loyalty, loyalty_redemption_discount,
+                                redeem_sale_loyalty, reverse_sale_loyalty)
+
+FRACTIONAL_UNITS = frozenset({
+    "g", "gram", "grams", "kg", "kilogram", "kilograms", "l", "litre", "litres",
+    "liter", "liters", "ml", "millilitre", "millilitres", "milliliter", "milliliters",
+    "m", "metre", "metres", "meter", "meters",
+})
+
+TENDER_ACCOUNTS = {
+    "cash": ("1000", "Cash on hand", "asset"),
+    "card": ("1010", "Card settlement clearing", "asset"),
+    "bank_transfer": ("1020", "Bank transfer clearing", "asset"),
+    "mobile_money": ("1030", "Mobile money clearing", "asset"),
+    "credit": ("1100", "Accounts receivable", "asset"),
+}
+
+
+async def tender_account(db: AsyncSession, tenant_id: uuid.UUID, method: str):
+    details = TENDER_ACCOUNTS.get(method)
+    if not details:
+        raise ValueError("unsupported payment method")
+    return await account(db, tenant_id, *details)
+
+
+async def _movement_allocations(db: AsyncSession, reference_type: str, reference_id: uuid.UUID) -> list[StockMovement]:
+    return (await db.scalars(select(StockMovement).where(
+        StockMovement.reference_type == reference_type,
+        StockMovement.reference_id == reference_id,
+    ).order_by(StockMovement.created_at, StockMovement.id))).all()
+
+
+async def _restore_sale_line_stock(db: AsyncSession, tenant_id: uuid.UUID, branch_id: uuid.UUID,
+                                   sale_line: SaleLine, quantity: Decimal, device_id: str,
+                                   reference_type: str, reference_id: uuid.UUID,
+                                   reason: str) -> Decimal:
+    """Restore a returned/voided sale to its original batch allocations."""
+    source = [movement for movement in await _movement_allocations(
+        db, "sale_line", sale_line.id,
+    ) if Decimal(movement.quantity or 0) < 0]
+    if not source:
+        # Historic sales pre-date batch allocation.  Retain their known line
+        # cost as an unbatched correction rather than fabricating a batch.
+        await adjust_stock(db, tenant_id, {
+            "branch_id": str(branch_id), "product_id": str(sale_line.product_id),
+            "quantity": str(quantity), "unit_cost": str(sale_line.unit_cost or 0),
+            "movement_type": reference_type, "reason": reason,
+        }, device_id, reference_type, reference_id)
+        return money(quantity * Decimal(sale_line.unit_cost or 0))
+
+    restored_by_batch: dict[str | None, Decimal] = {}
+    previous_returns = (await db.scalars(select(SaleReturnLine).join(
+        SaleReturn, SaleReturn.id == SaleReturnLine.sale_return_id).where(
+            SaleReturnLine.source_sale_line_id == sale_line.id,
+            SaleReturn.status == "posted"))).all()
+    for return_line in previous_returns:
+        for movement in await _movement_allocations(db, "sale_return_line", return_line.id):
+            if Decimal(movement.quantity or 0) > 0:
+                restored_by_batch[movement.batch_number] = restored_by_batch.get(
+                    movement.batch_number, Decimal("0")) + Decimal(movement.quantity)
+
+    remaining = quantity
+    restored_cost = Decimal("0")
+    for movement in source:
+        if remaining <= 0:
+            break
+        original = -Decimal(movement.quantity)
+        available = max(Decimal("0"), original - restored_by_batch.get(movement.batch_number, Decimal("0")))
+        portion = min(remaining, available)
+        if not portion:
+            continue
+        cost = Decimal(movement.unit_cost or sale_line.unit_cost or 0)
+        await adjust_stock(db, tenant_id, {
+            "branch_id": str(branch_id), "product_id": str(sale_line.product_id),
+            "quantity": str(portion), "batch_number": movement.batch_number,
+            "unit_cost": str(cost), "movement_type": reference_type, "reason": reason,
+        }, device_id, reference_type, reference_id)
+        restored_by_batch[movement.batch_number] = restored_by_batch.get(
+            movement.batch_number, Decimal("0")) + portion
+        restored_cost += portion * cost
+        remaining -= portion
+    if remaining:
+        raise ValueError("return exceeds the original batch allocation")
+    return money(restored_cost)
+
+
+def validate_sale_quantity(product: Product, quantity: Decimal) -> None:
+    """Permit fractional quantities only for products measured by weight, volume, or length."""
+    unit = product.unit.strip().lower()
+    if unit not in FRACTIONAL_UNITS and quantity != quantity.to_integral_value():
+        raise ValueError(f"{product.name} is sold in whole {product.unit or 'unit'} quantities")
+
+
+def _work_period(value: datetime | None, label: str) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{label} must include a time zone")
+    return value.astimezone(timezone.utc)
+
+
+async def _cash_session_totals(db: AsyncSession, tenant_id: uuid.UUID,
+                               session: CashSession) -> dict[str, Any]:
+    sales = (await db.scalars(select(Sale).where(
+        Sale.cash_session_id == session.id, Sale.status != "voided"))).all()
+    sale_ids = [sale.id for sale in sales]
+    payments = (await db.scalars(select(Payment).where(
+        Payment.sale_id.in_(sale_ids)))).all() if sale_ids else []
+    payments_by_method: dict[str, Decimal] = {}
+    for payment in payments:
+        payments_by_method[payment.method] = (
+            payments_by_method.get(payment.method, Decimal("0")) + Decimal(payment.amount))
+    refunds = (await db.scalars(select(SaleReturn).where(
+        SaleReturn.tenant_id == tenant_id, SaleReturn.cash_session_id == session.id,
+        SaleReturn.refund_method == "cash", SaleReturn.status == "posted"))).all()
+    gross_sales = sum((Decimal(sale.total) for sale in sales), Decimal("0"))
+    refund_total = sum((Decimal(refund.total) for refund in refunds), Decimal("0"))
+    expected = Decimal(session.opening_cash or 0) + payments_by_method.get("cash", Decimal("0")) - refund_total
+    return {
+        "sales_count": len(sales), "gross_sales": gross_sales,
+        "refund_count": len(refunds), "refund_total": refund_total,
+        "payments_by_method": payments_by_method, "expected_cash": expected,
+    }
+
+
+async def open_cash_session(db: AsyncSession, tenant_id: uuid.UUID, branch_id: uuid.UUID,
+                            cash_point_id: uuid.UUID, operator_id: uuid.UUID,
+                            opening_cash: Decimal, device_id: str,
+                            work_period_started_at: datetime | None = None,
+                            work_period_ends_at: datetime | None = None,
+                            session_id: uuid.UUID | None = None,
+                            session_number: str | None = None):
+    now = datetime.now(timezone.utc)
+    period_start = _work_period(work_period_started_at, "work period opening") or now
+    period_end = _work_period(work_period_ends_at, "work period closing")
+    if period_start > now:
+        raise ValueError("work period opening cannot be in the future")
+    if period_end and period_end <= period_start:
+        raise ValueError("work period closing must be after the opening time")
+    if period_end and period_end <= now:
+        raise ValueError("work period closing must be in the future")
+    # Release any terminals whose scheduled work period elapsed before
+    # checking this terminal's availability.
+    await close_due_cash_sessions(db, now=now, tenant_id=tenant_id)
+    branch = await db.scalar(select(Branch).where(
+        Branch.id == branch_id, Branch.tenant_id == tenant_id, Branch.active.is_(True)))
+    if not branch or opening_cash < 0:
+        raise ValueError("invalid branch or opening cash")
+    cash_point = await db.scalar(select(CashPoint).where(
+        CashPoint.id == cash_point_id, CashPoint.tenant_id == tenant_id,
+        CashPoint.branch_id == branch_id, CashPoint.active.is_(True)).with_for_update())
+    if not cash_point:
+        raise ValueError("cash point is not available at this branch")
+    occupied = await db.scalar(select(CashSession.id).where(
+        CashSession.tenant_id == tenant_id, CashSession.cash_point_id == cash_point.id,
+        CashSession.status == "open").limit(1))
+    if occupied:
+        raise ValueError(f"cash point {cash_point.number} is already in use")
+    existing = await db.scalar(select(CashSession).where(
+        CashSession.tenant_id == tenant_id, CashSession.branch_id == branch_id,
+        CashSession.operator_id == operator_id, CashSession.status == "open"))
+    if existing:
+        raise ValueError("operator already has an open cash session at this branch")
+    resolved_session_id = session_id or uuid.uuid4()
+    session = CashSession(id=resolved_session_id, tenant_id=tenant_id, branch_id=branch_id, cash_point_id=cash_point.id,
+                          operator_id=operator_id,
+                          session_number=session_number or f"CS-CP{cash_point.number:02d}-{str(resolved_session_id)[:8].upper()}",
+                          opening_cash=opening_cash, work_period_started_at=period_start,
+                          work_period_ends_at=period_end)
+    db.add(session)
+    await db.flush()
+    await audit(db, tenant_id, "cash_session.opened", "cash_session", str(session.id), {
+        "session_number": session.session_number, "branch_id": str(branch_id),
+        "cash_point_id": str(cash_point.id), "cash_point_number": cash_point.number,
+        "opening_cash": str(opening_cash),
+        "work_period_started_at": period_start.isoformat(),
+        "work_period_ends_at": period_end.isoformat() if period_end else None,
+    }, device_id)
+    return {"cash_session_id": str(session.id), "session_number": session.session_number,
+            "cash_point_id": str(cash_point.id), "cash_point_number": cash_point.number,
+            "status": session.status,
+            "work_period_started_at": session.work_period_started_at.isoformat(),
+            "work_period_ends_at": session.work_period_ends_at.isoformat() if session.work_period_ends_at else None}
+
+
+async def close_cash_session(db: AsyncSession, tenant_id: uuid.UUID, session_id: uuid.UUID,
+                             operator_id: uuid.UUID, closing_cash: Decimal, notes: str | None,
+                             device_id: str):
+    session = await db.scalar(select(CashSession).where(
+        CashSession.id == session_id, CashSession.tenant_id == tenant_id))
+    if not session or session.operator_id != operator_id or session.status != "open":
+        raise ValueError("open cash session not found for operator")
+    if closing_cash < 0:
+        raise ValueError("closing cash cannot be negative")
+    totals = await _cash_session_totals(db, tenant_id, session)
+    expected = totals["expected_cash"]
+    session.expected_cash = expected
+    session.closing_cash = closing_cash
+    session.closed_at = datetime.now(timezone.utc)
+    session.closing_notes = notes
+    session.status = "closed"
+    session.closure_reason = "manual"
+    cash_point = await db.get(CashPoint, session.cash_point_id) if session.cash_point_id else None
+    summary = {
+        "cash_session_id": str(session.id), "session_number": session.session_number,
+        "status": session.status, "cash_point_id": str(session.cash_point_id) if session.cash_point_id else None,
+        "cash_point_number": cash_point.number if cash_point else None,
+        "opened_at": session.created_at.isoformat() if session.created_at else None,
+        "sales_count": totals["sales_count"], "gross_sales": str(totals["gross_sales"]),
+        "refund_count": totals["refund_count"], "refund_total": str(totals["refund_total"]),
+        "net_sales": str(totals["gross_sales"] - totals["refund_total"]),
+        "payments_by_method": {method: str(amount) for method, amount in totals["payments_by_method"].items()},
+        "expected_cash": str(expected), "closing_cash": str(closing_cash),
+        "closed_at": session.closed_at.isoformat(),
+        "variance": str(closing_cash - expected),
+    }
+    await audit(db, tenant_id, "cash_session.closed", "cash_session", str(session.id), {
+        "expected_cash": str(expected), "closing_cash": str(closing_cash),
+        "variance": str(closing_cash - expected),
+        "cash_point_number": cash_point.number if cash_point else None,
+        "sales_count": totals["sales_count"], "gross_sales": str(totals["gross_sales"]),
+        "refund_total": str(totals["refund_total"]),
+        "net_sales": str(totals["gross_sales"] - totals["refund_total"]),
+        "payments_by_method": summary["payments_by_method"],
+    }, device_id)
+    return summary
+
+
+async def close_due_cash_sessions(db: AsyncSession, now: datetime | None = None,
+                                  tenant_id: uuid.UUID | None = None) -> int:
+    """Close scheduled sessions without fabricating a physical cash count."""
+    closed_at = now or datetime.now(timezone.utc)
+    statement = select(CashSession).where(
+        CashSession.status == "open", CashSession.work_period_ends_at.is_not(None),
+        CashSession.work_period_ends_at <= closed_at,
+    )
+    if tenant_id:
+        statement = statement.where(CashSession.tenant_id == tenant_id)
+    sessions = (await db.scalars(statement.order_by(CashSession.work_period_ends_at).with_for_update(
+        skip_locked=True))).all()
+    for session in sessions:
+        totals = await _cash_session_totals(db, session.tenant_id, session)
+        session.expected_cash = totals["expected_cash"]
+        session.closing_cash = None
+        session.closed_at = closed_at
+        session.closing_notes = (
+            "Automatically closed when the scheduled work period ended; "
+            "physical cash was not counted."
+        )
+        session.status = "auto_closed"
+        session.closure_reason = "work_period_elapsed"
+        point = await db.get(CashPoint, session.cash_point_id) if session.cash_point_id else None
+        await audit(db, session.tenant_id, "cash_session.auto_closed", "cash_session", str(session.id), {
+            "scheduled_close_at": session.work_period_ends_at.isoformat() if session.work_period_ends_at else None,
+            "closed_at": closed_at.isoformat(), "expected_cash": str(totals["expected_cash"]),
+            "cash_point_number": point.number if point else None,
+            "sales_count": totals["sales_count"], "gross_sales": str(totals["gross_sales"]),
+            "refund_total": str(totals["refund_total"]),
+            "net_sales": str(totals["gross_sales"] - totals["refund_total"]),
+            "payments_by_method": {method: str(amount) for method, amount in totals["payments_by_method"].items()},
+        }, "system:pos-session-worker")
+    return len(sessions)
+
+
+async def refund_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID,
+                      payload: dict[str, Any], device_id: str):
+    requested_return_id = payload.get("sale_return_id")
+    if requested_return_id:
+        existing_refund = await db.scalar(select(SaleReturn).where(
+            SaleReturn.id == uuid.UUID(str(requested_return_id))).with_for_update())
+        if existing_refund:
+            if existing_refund.tenant_id != tenant_id or existing_refund.sale_id != sale_id:
+                raise ValueError("sale return id belongs to a different transaction")
+            return {"sale_return_id": str(existing_refund.id), "sale_id": str(sale_id),
+                    "total": str(existing_refund.total), "duplicate": True}
+    sale = await db.scalar(select(Sale).where(
+        Sale.id == sale_id, Sale.tenant_id == tenant_id).with_for_update())
+    if not sale or sale.status in {"refunded", "voided"}:
+        raise ValueError("sale is not refundable")
+    refund_method = payload.get("refund_method", "cash")
+    condition = payload.get("item_condition", "resellable")
+    cash_session_id = payload.get("cash_session_id")
+    if refund_method not in {"cash", "card", "bank_transfer", "credit_note"}:
+        raise ValueError("unsupported refund method")
+    if condition not in {"resellable", "damaged", "expired"}:
+        raise ValueError("unsupported returned item condition")
+    if refund_method == "cash" and not cash_session_id:
+        raise ValueError("an open cash session is required for a cash refund")
+    # A till is only affected when physical cash is handed back.  Do not retain
+    # a stale session selection when a user switches the refund method in the
+    # return screen.
+    if refund_method != "cash":
+        cash_session_id = None
+    if cash_session_id:
+        cash_session = await db.scalar(select(CashSession).where(
+            CashSession.id == uuid.UUID(str(cash_session_id)), CashSession.tenant_id == tenant_id,
+            CashSession.branch_id == sale.branch_id, CashSession.status == "open"))
+        if not cash_session:
+            raise ValueError("selected cash session is not open for this branch")
+        if (cash_session.work_period_ends_at
+                and cash_session.work_period_ends_at <= datetime.now(timezone.utc)):
+            raise ValueError("selected cash session work period has ended")
+        refunded_by_user_id = payload.get("refunded_by_user_id")
+        if not refunded_by_user_id or cash_session.operator_id != uuid.UUID(str(refunded_by_user_id)):
+            raise ValueError("selected cash session belongs to another cashier")
+    sale_lines = (await db.scalars(select(SaleLine).where(SaleLine.sale_id == sale.id))).all()
+    by_product = {str(line.product_id): line for line in sale_lines}
+    products = (await db.scalars(select(Product).where(
+        Product.tenant_id == tenant_id,
+        Product.id.in_([line.product_id for line in sale_lines]),
+    ))).all()
+    products_by_id = {str(product.id): product for product in products}
+    prior_returns = (await db.execute(select(SaleReturnLine).join(
+        SaleReturn, SaleReturn.id == SaleReturnLine.sale_return_id).where(
+        SaleReturn.sale_id == sale.id, SaleReturn.status == "posted"))).scalars().all()
+    returned_by_product: dict[str, Decimal] = {}
+    for prior in prior_returns:
+        key = str(prior.product_id)
+        returned_by_product[key] = returned_by_product.get(key, Decimal("0")) + Decimal(prior.quantity)
+    requested_by_product: dict[str, Decimal] = {}
+    for raw in payload.get("lines", []):
+        product_id = str(raw["product_id"])
+        quantity = Decimal(str(raw["quantity"]))
+        requested_by_product[product_id] = requested_by_product.get(product_id, Decimal(0)) + quantity
+
+    if not requested_by_product:
+        raise ValueError("refund requires at least one line")
+
+    # Validate the complete request before creating movements.  In particular,
+    # a caller must not be able to repeat a product in two payload lines and
+    # receive more than the original quantity.
+    for product_id, quantity in requested_by_product.items():
+        line = by_product.get(product_id)
+        product = products_by_id.get(product_id)
+        already_returned = returned_by_product.get(product_id, Decimal(0))
+        if not line or not product or quantity <= 0 or quantity + already_returned > line.quantity:
+            raise ValueError("refund quantity exceeds sale quantity")
+        validate_sale_quantity(product, quantity)
+
+    returned = Decimal("0")
+    returned_cost = Decimal("0")
+    refund = SaleReturn(id=uuid.UUID(str(requested_return_id)) if requested_return_id else None,
+                        tenant_id=tenant_id, sale_id=sale.id, branch_id=sale.branch_id,
+                        cash_session_id=uuid.UUID(str(cash_session_id)) if cash_session_id else None,
+                        refunded_by_user_id=uuid.UUID(str(payload["refunded_by_user_id"]))
+                        if payload.get("refunded_by_user_id") else None,
+                        refund_method=refund_method, item_condition=condition,
+                        reason=payload.get("reason", "customer return"), total=0)
+    db.add(refund)
+    await db.flush()
+    for product_id, quantity in requested_by_product.items():
+        line = by_product[product_id]
+        line_total = money(quantity * line.unit_price)
+        line_cost = money(quantity * Decimal(line.unit_cost or 0))
+        return_line = SaleReturnLine(sale_return_id=refund.id, source_sale_line_id=line.id,
+                                     product_id=line.product_id, quantity=quantity,
+                                     unit_price=line.unit_price, unit_cost=line.unit_cost,
+                                     line_total=line_total)
+        db.add(return_line)
+        await db.flush()
+        if condition == "resellable":
+            line_cost = await _restore_sale_line_stock(
+                db, tenant_id, sale.branch_id, line, quantity, device_id,
+                "sale_return_line", return_line.id, str(sale.receipt_number),
+            )
+        returned += line_total
+        returned_cost += line_cost
+    if returned <= 0:
+        raise ValueError("refund requires at least one line")
+    refund.total = returned
+    posted_returns = (await db.scalars(select(SaleReturn).where(
+        SaleReturn.sale_id == sale.id, SaleReturn.status == "posted"))).all()
+    total_returned = sum((Decimal(item.total) for item in posted_returns), Decimal(0))
+    if total_returned >= sale.total:
+        sale.status = "refunded"
+    else:
+        sale.status = "partially_refunded"
+    revenue = await account(db, tenant_id, "4000", "Sales revenue", "income")
+    inventory = await account(db, tenant_id, "1200", "Inventory", "asset")
+    cogs = await account(db, tenant_id, "5000", "Cost of goods sold", "expense")
+    settlement_account = (await account(db, tenant_id, "2200", "Customer credit notes", "liability")
+                          if refund_method == "credit_note"
+                          else await tender_account(db, tenant_id, refund_method))
+    journal = JournalEntry(tenant_id=tenant_id, reference_type="sale_return", reference_id=refund.id,
+                           description=f"Refund for {sale.receipt_number}")
+    db.add(journal)
+    await db.flush()
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id,
+                       debit=returned, credit=0))
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement_account.id,
+                       debit=0, credit=returned))
+    if condition == "resellable" and returned_cost:
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                           debit=returned_cost, credit=0))
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=cogs.id,
+                           debit=0, credit=returned_cost))
+    await audit(db, tenant_id, "sale.refunded", "sale_return", str(refund.id), {
+        "sale_id": str(sale.id), "total": str(returned), "status": sale.status,
+        "refund_method": refund_method, "item_condition": condition,
+        "returned_to_stock": condition == "resellable",
+        "journal_entry_id": str(journal.id),
+    }, device_id)
+    await reverse_sale_loyalty(db, tenant_id, sale, refund.id, returned,
+                               uuid.UUID(str(payload["refunded_by_user_id"]))
+                               if payload.get("refunded_by_user_id") else None)
+    return {"sale_return_id": str(refund.id), "sale_id": str(sale.id), "total": str(returned)}
+
+
+async def void_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID,
+                    reason: str, device_id: str) -> dict[str, str]:
+    """Void an erroneous receipt without erasing its stock, financial, or audit history."""
+    sale = await db.scalar(select(Sale).where(
+        Sale.id == sale_id, Sale.tenant_id == tenant_id).with_for_update())
+    if not sale or sale.status == "voided":
+        raise ValueError("sale receipt is not available to void")
+    active_return = await db.scalar(select(SaleReturn.id).where(
+        SaleReturn.sale_id == sale.id, SaleReturn.status == "posted").limit(1))
+    if active_return:
+        raise ValueError("void the related return receipt before voiding this sale")
+    sale_lines = (await db.scalars(select(SaleLine).where(SaleLine.sale_id == sale.id))).all()
+    if not sale_lines:
+        raise ValueError("sale receipt has no lines to void")
+    for line in sale_lines:
+        await _restore_sale_line_stock(
+            db, tenant_id, sale.branch_id, line, Decimal(line.quantity), device_id,
+            "sale_void_line", sale.id, reason,
+        )
+    revenue = await account(db, tenant_id, "4000", "Sales revenue", "income")
+    inventory = await account(db, tenant_id, "1200", "Inventory", "asset")
+    cogs = await account(db, tenant_id, "5000", "Cost of goods sold", "expense")
+    journal = JournalEntry(tenant_id=tenant_id, reference_type="sale_void", reference_id=sale.id,
+                           description=f"Voided sale {sale.receipt_number}: {reason}")
+    db.add(journal)
+    await db.flush()
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id,
+                       debit=money(sale.subtotal - sale.discount), credit=0))
+    if sale.tax_amount:
+        vat_payable = await account(db, tenant_id, "2205", "VAT payable", "liability")
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=vat_payable.id,
+                           debit=sale.tax_amount, credit=0))
+    payments = (await db.scalars(select(Payment).where(Payment.sale_id == sale.id))).all()
+    for payment in payments:
+        settlement = await tender_account(db, tenant_id, payment.method)
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement.id,
+                           debit=0, credit=payment.amount))
+        if payment.method == "credit":
+            receivables = (await db.scalars(select(Receivable).where(
+                Receivable.tenant_id == tenant_id, Receivable.reference == sale.receipt_number,
+                Receivable.status == "open"))).all()
+            for receivable in receivables:
+                receivable.status = "voided"
+    reversed_cost = sum((Decimal(line.unit_cost or 0) * Decimal(line.quantity)
+                         for line in sale_lines), Decimal("0"))
+    if reversed_cost:
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                           debit=reversed_cost, credit=0))
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=cogs.id,
+                           debit=0, credit=reversed_cost))
+    sale.status = "voided"
+    await audit(db, tenant_id, "sale.voided", "sale", str(sale.id), {
+        "receipt_number": sale.receipt_number, "total": str(sale.total),
+        "reason": reason, "journal_entry_id": str(journal.id),
+    }, device_id)
+    return {"sale_id": str(sale.id), "status": sale.status, "journal_entry_id": str(journal.id)}
+
+
+async def void_sale_return(db: AsyncSession, tenant_id: uuid.UUID, return_id: uuid.UUID,
+                           reason: str, device_id: str) -> dict[str, str]:
+    """Void an erroneous return and restore the original sale's refundable balance."""
+    refund = await db.scalar(select(SaleReturn).where(
+        SaleReturn.id == return_id, SaleReturn.tenant_id == tenant_id).with_for_update())
+    if not refund or refund.status != "posted":
+        raise ValueError("return receipt is not available to void")
+    sale = await db.scalar(select(Sale).where(Sale.id == refund.sale_id).with_for_update())
+    if not sale or sale.status == "voided":
+        raise ValueError("original sale is not available")
+    lines = (await db.scalars(select(SaleReturnLine).where(
+        SaleReturnLine.sale_return_id == refund.id))).all()
+    if refund.item_condition == "resellable":
+        for line in lines:
+            movements = [movement for movement in await _movement_allocations(
+                db, "sale_return_line", line.id,
+            ) if Decimal(movement.quantity or 0) > 0]
+            if not movements:
+                await adjust_stock(db, tenant_id, {
+                    "branch_id": str(refund.branch_id), "product_id": str(line.product_id),
+                    "quantity": str(-Decimal(line.quantity)), "batch_number": None,
+                    "unit_cost": str(line.unit_cost or 0), "movement_type": "sale_return_void",
+                    "reason": reason,
+                }, device_id, "sale_return_void", refund.id)
+                continue
+            for movement in movements:
+                await adjust_stock(db, tenant_id, {
+                    "branch_id": str(refund.branch_id), "product_id": str(line.product_id),
+                    "quantity": str(-Decimal(movement.quantity)),
+                    "batch_number": movement.batch_number,
+                    "unit_cost": str(movement.unit_cost or line.unit_cost or 0),
+                    "movement_type": "sale_return_void", "reason": reason,
+                }, device_id, "sale_return_void", refund.id)
+    revenue = await account(db, tenant_id, "4000", "Sales revenue", "income")
+    inventory = await account(db, tenant_id, "1200", "Inventory", "asset")
+    cogs = await account(db, tenant_id, "5000", "Cost of goods sold", "expense")
+    settlement_account = (await account(db, tenant_id, "2200", "Customer credit notes", "liability")
+                          if refund.refund_method == "credit_note"
+                          else await tender_account(db, tenant_id, refund.refund_method))
+    journal = JournalEntry(tenant_id=tenant_id, reference_type="sale_return_void",
+                           reference_id=refund.id,
+                           description=f"Voided return for {sale.receipt_number}: {reason}")
+    db.add(journal)
+    await db.flush()
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement_account.id,
+                       debit=refund.total, credit=0))
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id,
+                       debit=0, credit=refund.total))
+    reversed_return_cost = sum((Decimal(line.unit_cost or 0) * Decimal(line.quantity)
+                                for line in lines), Decimal("0"))
+    if refund.item_condition == "resellable" and reversed_return_cost:
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=cogs.id,
+                           debit=reversed_return_cost, credit=0))
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                           debit=0, credit=reversed_return_cost))
+    refund.status = "voided"
+    posted_returns = (await db.scalars(select(SaleReturn).where(
+        SaleReturn.sale_id == sale.id, SaleReturn.status == "posted"))).all()
+    active_return_total = sum((Decimal(item.total) for item in posted_returns), Decimal(0))
+    sale.status = "refunded" if active_return_total >= sale.total else (
+        "partially_refunded" if active_return_total > 0 else "posted")
+    await audit(db, tenant_id, "sale_return.voided", "sale_return", str(refund.id), {
+        "sale_id": str(sale.id), "total": str(refund.total), "reason": reason,
+        "journal_entry_id": str(journal.id), "sale_status": sale.status,
+    }, device_id)
+    return {"sale_return_id": str(refund.id), "status": refund.status,
+            "sale_status": sale.status, "journal_entry_id": str(journal.id)}
+
+
+async def held_sale_details(db: AsyncSession, record: HeldSale) -> dict[str, Any]:
+    """Return a parked basket without implying that stock was reserved."""
+    customer = await db.get(Customer, record.customer_id) if record.customer_id else None
+    lines = (await db.execute(select(HeldSaleLine, Product).join(
+        Product, Product.id == HeldSaleLine.product_id).where(
+        HeldSaleLine.held_sale_id == record.id))).all()
+    return {
+        "id": str(record.id), "reference": record.reference, "branch_id": str(record.branch_id),
+        "customer_id": str(record.customer_id) if record.customer_id else None,
+        "customer_name": customer.name if customer else None,
+        "cash_session_id": str(record.cash_session_id) if record.cash_session_id else None,
+        "status": record.status, "note": record.note, "subtotal": str(record.subtotal),
+        "line_count": record.line_count, "created_at": record.created_at.isoformat() if record.created_at else None,
+        "lines": [{"product_id": str(line.product_id), "name": product.name,
+                   "stock_code": product.sku, "barcode": product.barcode,
+                   "quantity": str(line.quantity), "unit_price": str(line.unit_price)}
+                  for line, product in lines],
+    }
+
+
+async def create_held_sale(db: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.UUID,
+                           payload: dict[str, Any], device_id: str) -> dict[str, Any]:
+    """Park a basket for later.  Holding never reserves or reduces stock."""
+    branch_id = uuid.UUID(str(payload["branch_id"]))
+    branch = await db.scalar(select(Branch).where(Branch.id == branch_id, Branch.tenant_id == tenant_id,
+                                                  Branch.active.is_(True)))
+    if not branch:
+        raise ValueError("branch is not available in this tenant")
+    customer_id = payload.get("customer_id")
+    if customer_id:
+        customer = await db.scalar(select(Customer).where(
+            Customer.id == uuid.UUID(str(customer_id)), Customer.tenant_id == tenant_id))
+        if not customer:
+            raise ValueError("customer is not available in this tenant")
+        if not customer.active:
+            raise ValueError("customer is inactive; contact an administrator for clarification")
+    raw_lines = payload.get("lines", [])
+    if not raw_lines:
+        raise ValueError("a held sale needs at least one item")
+    product_ids = [uuid.UUID(str(line["product_id"])) for line in raw_lines]
+    products = (await db.scalars(select(Product).where(
+        Product.tenant_id == tenant_id, Product.id.in_(product_ids), Product.active.is_(True),
+        Product.pos_enabled.is_(True)))).all()
+    products_by_id = {product.id: product for product in products}
+    subtotal = Decimal("0")
+    prepared: list[tuple[uuid.UUID, Decimal, Decimal]] = []
+    for raw in raw_lines:
+        product_id = uuid.UUID(str(raw["product_id"]))
+        product = products_by_id.get(product_id)
+        quantity = Decimal(str(raw["quantity"]))
+        unit_price = money(raw["unit_price"])
+        if not product or quantity <= 0:
+            raise ValueError("invalid product or quantity in held sale")
+        validate_sale_quantity(product, quantity)
+        # A hold preserves the displayed price, but cannot be used to smuggle
+        # an arbitrary override past the checkout permission check.
+        if unit_price != money(product.selling_price):
+            raise ValueError("held sale price must match the current product price")
+        prepared.append((product_id, quantity, unit_price))
+        subtotal += money(quantity * unit_price)
+    record = HeldSale(
+        tenant_id=tenant_id, branch_id=branch_id, created_by_user_id=user_id,
+        customer_id=uuid.UUID(str(customer_id)) if customer_id else None,
+        cash_session_id=uuid.UUID(str(payload["cash_session_id"])) if payload.get("cash_session_id") else None,
+        reference=f"HOLD-{datetime.now(timezone.utc):%Y%m%d}-{uuid.uuid4().hex[:8].upper()}",
+        note=(payload.get("note") or "").strip() or None, subtotal=money(subtotal),
+        line_count=len(prepared),
+    )
+    db.add(record)
+    await db.flush()
+    for product_id, quantity, unit_price in prepared:
+        db.add(HeldSaleLine(held_sale_id=record.id, product_id=product_id,
+                            quantity=quantity, unit_price=unit_price))
+    await audit(db, tenant_id, "sale.held", "held_sale", str(record.id), {
+        "reference": record.reference, "branch_id": str(branch_id), "line_count": len(prepared),
+        "subtotal": str(record.subtotal), "cash_session_id": str(record.cash_session_id) if record.cash_session_id else None,
+    }, device_id)
+    await db.flush()
+    return await held_sale_details(db, record)
+
+
+async def cancel_held_sale(db: AsyncSession, tenant_id: uuid.UUID, held_sale_id: uuid.UUID,
+                           user_id: uuid.UUID, device_id: str, can_manage: bool) -> dict[str, str]:
+    record = await db.scalar(select(HeldSale).where(
+        HeldSale.id == held_sale_id, HeldSale.tenant_id == tenant_id).with_for_update())
+    if not record or record.status != "held":
+        raise ValueError("held sale is no longer available")
+    if not can_manage and record.created_by_user_id != user_id:
+        raise ValueError("you can cancel only your own held sales")
+    record.status = "cancelled"
+    await audit(db, tenant_id, "sale_hold.cancelled", "held_sale", str(record.id), {
+        "reference": record.reference, "branch_id": str(record.branch_id),
+    }, device_id)
+    return {"id": str(record.id), "status": record.status}
+
+
+async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any], device_id: str):
+    client_request_id = (payload.get("client_request_id") or "").strip() or None
+    if client_request_id:
+        previous = await db.scalar(select(Sale).where(
+            Sale.tenant_id == tenant_id, Sale.client_request_id == client_request_id))
+        if previous:
+            previous_session = await db.get(CashSession, previous.cash_session_id) if previous.cash_session_id else None
+            previous_point = await db.get(CashPoint, previous_session.cash_point_id) if previous_session and previous_session.cash_point_id else None
+            return {"sale_id": str(previous.id), "receipt_number": previous.receipt_number,
+                    "cash_point_number": previous_point.number if previous_point else None,
+                    "total": str(previous.total), "low_stock": [], "duplicate": True}
+    branch_id = uuid.UUID(str(payload["branch_id"]))
+    lines = payload.get("lines", [])
+    payments = payload.get("payments", [])
+    if not lines:
+        raise ValueError("a sale requires at least one line")
+    if not payments:
+        raise ValueError("a sale requires at least one payment")
+    branch = await db.scalar(select(Branch).where(Branch.id == branch_id, Branch.tenant_id == tenant_id))
+    if not branch or not branch.active:
+        raise ValueError("branch is not available in this tenant")
+    customer_id = payload.get("customer_id")
+    if customer_id:
+        customer = await db.scalar(select(Customer).where(
+            Customer.id == uuid.UUID(str(customer_id)), Customer.tenant_id == tenant_id))
+        if not customer:
+            raise ValueError("customer is not available in this tenant")
+        if not customer.active:
+            raise ValueError("customer is inactive; contact an administrator for clarification")
+    cash_session_id = payload.get("cash_session_id")
+    if not cash_session_id:
+        raise ValueError("open a cash point before completing a sale")
+    cash_session = await db.scalar(select(CashSession).where(
+        CashSession.id == uuid.UUID(str(cash_session_id)), CashSession.tenant_id == tenant_id,
+        CashSession.branch_id == branch_id, CashSession.status == "open"))
+    if not cash_session or not cash_session.cash_point_id:
+        raise ValueError("cash session must be open at a cash point")
+    if cash_session.work_period_ends_at and cash_session.work_period_ends_at <= datetime.now(timezone.utc):
+        raise ValueError("cash session work period has ended; open a new terminal session")
+    sold_by_user_id = payload.get("sold_by_user_id")
+    if not sold_by_user_id or cash_session.operator_id != uuid.UUID(str(sold_by_user_id)):
+        raise ValueError("cash session belongs to another cashier")
+    cash_point = await db.scalar(select(CashPoint).where(
+        CashPoint.id == cash_session.cash_point_id, CashPoint.tenant_id == tenant_id,
+        CashPoint.branch_id == branch_id, CashPoint.active.is_(True)))
+    if not cash_point:
+        raise ValueError("cash point is not available at this branch")
+    sale_id = uuid.UUID(str(payload["sale_id"])) if payload.get("sale_id") else uuid.uuid4()
+    subtotal = Decimal("0")
+    prepared: list[tuple[Product, uuid.UUID, Decimal, Decimal, Decimal, Decimal, list[dict[str, Any]]]] = []
+    requested_quantities: dict[uuid.UUID, Decimal] = {}
+    for raw in lines:
+        product_id = uuid.UUID(str(raw["product_id"]))
+        quantity = Decimal(str(raw["quantity"]))
+        if quantity <= 0:
+            raise ValueError("invalid product or quantity in sale")
+        requested_quantities[product_id] = requested_quantities.get(product_id, Decimal("0")) + quantity
+
+    # Hold the inventory rows until this sale is committed. This prevents two
+    # tills from both selling the final unit after reading the same balance.
+    locked_balances = (await db.scalars(select(StockBalance).where(
+        StockBalance.tenant_id == tenant_id,
+        StockBalance.branch_id == branch_id,
+        StockBalance.product_id.in_(requested_quantities),
+    ).order_by(StockBalance.product_id).with_for_update())).all()
+    balances_by_product = {balance.product_id: balance for balance in locked_balances}
+    for product_id, requested_quantity in requested_quantities.items():
+        balance = balances_by_product.get(product_id)
+        if not balance or Decimal(balance.quantity or 0) < requested_quantity:
+            raise ValueError("item has not been received or has insufficient stock at this branch")
+
+    for raw in lines:
+        product_id = uuid.UUID(str(raw["product_id"]))
+        product = await db.scalar(select(Product).where(
+            Product.id == product_id, Product.tenant_id == tenant_id))
+        quantity = Decimal(str(raw["quantity"]))
+        if not product or not product.active or not product.pos_enabled or quantity <= 0:
+            raise ValueError("invalid product or quantity in sale")
+        validate_sale_quantity(product, quantity)
+        unit_price = money(raw.get("unit_price") or product.selling_price)
+        if unit_price != money(product.selling_price) and not (payload.get("price_override_reason") or "").strip():
+            raise ValueError("a price override requires a reason")
+        allocations = await allocate_stock_batches(
+            db, tenant_id, branch_id, product_id, quantity, product,
+        )
+        # Capture the weighted cost from the actual FEFO allocations. Later
+        # supplier-price changes must not rewrite a posted receipt's margin.
+        allocated_cost = sum((entry["quantity"] * entry["unit_cost"] for entry in allocations), Decimal("0"))
+        unit_cost = money(allocated_cost / quantity) if quantity else money(product.cost_price)
+        line_total = money(unit_price * quantity)
+        subtotal += line_total
+        prepared.append((product, product_id, quantity, unit_price, line_total, unit_cost, allocations))
+    discount = money(payload.get("discount", 0))
+    if discount and not (payload.get("discount_reason") or "").strip():
+        raise ValueError("a discount requires a reason")
+    loyalty_points_to_redeem = Decimal(str(payload.get("loyalty_points_to_redeem") or 0))
+    loyalty_discount = await loyalty_redemption_discount(
+        db, tenant_id, uuid.UUID(str(customer_id)) if customer_id else None,
+        loyalty_points_to_redeem, subtotal - discount,
+    )
+    discount += loyalty_discount
+    taxable_amount = money(subtotal - discount)
+    tax_rate = Decimal(str(payload.get("tax_rate") or 0))
+    tax_amount = money(taxable_amount * tax_rate / Decimal("100"))
+    total = money(taxable_amount + tax_amount)
+    if total < 0:
+        raise ValueError("discount cannot exceed subtotal")
+    paid = sum((money(item["amount"]) for item in payments), Decimal("0"))
+    if paid != total:
+        raise ValueError(f"payment total {paid} does not match sale total {total}")
+    if any(payment["method"] == "credit" for payment in payments) and not customer_id:
+        raise ValueError("select a customer before using credit payment")
+    receipt = payload.get("receipt_number") or (
+        f"CP{cash_point.number:02d}-{datetime.now(timezone.utc):%Y%m%d}-{sale_id.hex[:8].upper()}"
+    )
+    employee_id = payload.get("employee_id")
+    held_sale_id = payload.get("held_sale_id")
+    held_sale: HeldSale | None = None
+    if held_sale_id:
+        held_sale = await db.scalar(select(HeldSale).where(
+            HeldSale.id == uuid.UUID(str(held_sale_id)), HeldSale.tenant_id == tenant_id).with_for_update())
+        if not held_sale or held_sale.status != "held" or held_sale.branch_id != branch_id:
+            raise ValueError("held sale is no longer available for this branch")
+        if held_sale.created_by_user_id and held_sale.created_by_user_id != uuid.UUID(str(sold_by_user_id)):
+            raise ValueError("held sale belongs to another cashier")
+    sale = Sale(id=sale_id, tenant_id=tenant_id, branch_id=branch_id,
+                sold_by_user_id=uuid.UUID(str(sold_by_user_id)) if sold_by_user_id else None,
+                customer_id=uuid.UUID(str(customer_id)) if customer_id else None,
+                employee_id=uuid.UUID(str(employee_id)) if employee_id else None,
+                cash_session_id=cash_session.id,
+                receipt_number=receipt, client_request_id=client_request_id,
+                subtotal=subtotal, discount=discount,
+                discount_reason=("; ".join(item for item in [
+                    (payload.get("discount_reason") or "").strip(),
+                    f"Loyalty redemption ({loyalty_points_to_redeem} points)" if loyalty_points_to_redeem else "",
+                ]) or None),
+                tax_rate=tax_rate, tax_amount=tax_amount, total=total)
+    # The uniqueness check above handles normal retries.  The savepoint also
+    # makes two simultaneous clicks safe: the loser returns the winner's
+    # receipt instead of posting inventory and revenue twice.
+    try:
+        async with db.begin_nested():
+            db.add(sale)
+            await db.flush()
+    except IntegrityError:
+        if not client_request_id:
+            raise
+        previous = await db.scalar(select(Sale).where(
+            Sale.tenant_id == tenant_id, Sale.client_request_id == client_request_id))
+        if not previous:
+            raise
+        return {"sale_id": str(previous.id), "receipt_number": previous.receipt_number,
+                "cash_point_number": cash_point.number, "total": str(previous.total),
+                "low_stock": [], "duplicate": True}
+    low_stock = []
+    reported_low_stock: set[uuid.UUID] = set()
+    total_cost = Decimal("0")
+    for product, product_id, quantity, unit_price, line_total, unit_cost, allocations in prepared:
+        sale_line = SaleLine(sale_id=sale.id, product_id=product_id, quantity=quantity,
+                             unit_price=unit_price, unit_cost=unit_cost, line_total=line_total)
+        db.add(sale_line)
+        await db.flush()
+        remaining = Decimal("0")
+        for allocation in allocations:
+            adjustment = await adjust_stock(db, tenant_id, {
+                "branch_id": str(branch_id), "product_id": str(product_id),
+                "quantity": str(-allocation["quantity"]), "movement_type": "sale",
+                "batch_number": allocation["batch_number"],
+                "unit_cost": str(allocation["unit_cost"]), "reason": receipt,
+            }, device_id, "sale_line", sale_line.id)
+            remaining = Decimal(adjustment["balance"])
+        if product_id not in reported_low_stock and (
+            remaining < LOW_STOCK_QUANTITY or remaining <= product.reorder_level
+        ):
+            reported_low_stock.add(product_id)
+            low_stock.append({"product_id": str(product_id), "name": product.name,
+                              "stock_code": product.sku, "quantity": str(remaining),
+                              "unit": product.unit, "reorder_level": product.reorder_level})
+        total_cost += money(unit_cost * quantity)
+    for payment in payments:
+        db.add(Payment(sale_id=sale.id, method=payment["method"],
+                       amount=money(payment["amount"]), reference=payment.get("reference")))
+    revenue = await account(db, tenant_id, "4000", "Sales revenue", "income")
+    vat_payable = await account(db, tenant_id, "2205", "VAT payable", "liability")
+    inventory = await account(db, tenant_id, "1200", "Inventory", "asset")
+    cogs = await account(db, tenant_id, "5000", "Cost of goods sold", "expense")
+    journal = JournalEntry(tenant_id=tenant_id, reference_type="sale", reference_id=sale.id,
+                           description=f"Sale {receipt}")
+    db.add(journal)
+    await db.flush()
+    for payment in payments:
+        amount = money(payment["amount"])
+        settlement = await tender_account(db, tenant_id, payment["method"])
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement.id, debit=amount, credit=0))
+        if payment["method"] == "credit":
+            db.add(Receivable(
+                tenant_id=tenant_id, customer_id=uuid.UUID(str(customer_id)),
+                reference=receipt, description=f"POS credit sale {receipt}", amount=amount,
+                received_amount=0, status="open", branch_id=branch_id, due_date=date.today(),
+                source_type="pos_credit_sale", source_id=sale.id, source_journal_entry_id=journal.id,
+            ))
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id, debit=0, credit=taxable_amount))
+    if tax_amount:
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=vat_payable.id, debit=0, credit=tax_amount))
+    if total_cost:
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=cogs.id, debit=total_cost, credit=0))
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id, debit=0, credit=total_cost))
+    if held_sale:
+        held_sale.status = "completed"
+        await audit(db, tenant_id, "sale_hold.completed", "held_sale", str(held_sale.id), {
+            "reference": held_sale.reference, "sale_id": str(sale.id), "receipt_number": receipt,
+        }, device_id)
+    await award_sale_loyalty(db, tenant_id, sale.customer_id, sale.id, total,
+                              sale.sold_by_user_id)
+    await redeem_sale_loyalty(db, tenant_id, sale.customer_id, sale.id,
+                               loyalty_points_to_redeem, sale.sold_by_user_id)
+    await audit(db, tenant_id, "sale.posted", "sale", str(sale.id), {
+        "receipt_number": receipt, "total": str(total), "line_count": len(lines),
+        "cash_point_number": cash_point.number, "discount": str(discount),
+        "loyalty_points_redeemed": str(loyalty_points_to_redeem),
+        "discount_reason": sale.discount_reason, "tax_rate": str(tax_rate),
+        "tax_amount": str(tax_amount), "price_override_reason": payload.get("price_override_reason"),
+        "payments": [{"method": item["method"], "amount": str(money(item["amount"]))} for item in payments],
+    }, device_id)
+    return {"sale_id": str(sale.id), "receipt_number": receipt,
+            "cash_point_number": cash_point.number, "total": str(total),
+            "low_stock": low_stock, "duplicate": False}
+
+
+__all__ = ["cancel_held_sale", "close_cash_session", "close_due_cash_sessions", "create_held_sale", "create_sale",
+           "held_sale_details", "open_cash_session", "refund_sale", "void_sale", "void_sale_return"]

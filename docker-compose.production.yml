@@ -1,0 +1,100 @@
+# Public-cloud runtime only.  PostgreSQL and Redis are managed services, not
+# containers exposed alongside the application.  Put a TLS reverse proxy in
+# front of the web service and publish immutable, scanned image digests.
+x-api-environment: &api-environment
+  ENVIRONMENT: production
+  DATABASE_URL: ${DATABASE_URL:?set the managed PostgreSQL connection URL}
+  REDIS_URL: ${REDIS_URL:?set the managed Redis connection URL}
+  AUTO_CREATE_SCHEMA: "false"
+  JWT_SECRET: ${JWT_SECRET:?set a long random JWT secret}
+  MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?set a Fernet key}
+  TENANT_SECRET_ENCRYPTION_KEY: ${TENANT_SECRET_ENCRYPTION_KEY:?set a distinct Fernet key}
+  METRICS_TOKEN: ${METRICS_TOKEN:?set a long random metrics token}
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:?set the API hostname}
+  CORS_ORIGINS: ${CORS_ORIGINS:?set explicit HTTPS browser origins}
+  RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
+  AUTH_RATE_LIMIT_PER_MINUTE: ${AUTH_RATE_LIMIT_PER_MINUTE:-10}
+  SYNC_WORKER_INTERVAL_SECONDS: ${SYNC_WORKER_INTERVAL_SECONDS:-5}
+  SYNC_WORKER_BATCH_SIZE: ${SYNC_WORKER_BATCH_SIZE:-50}
+  MAINTENANCE_INTERVAL_SECONDS: ${MAINTENANCE_INTERVAL_SECONDS:-86400}
+  AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-2555}
+  LICENSE_PAYMENT_SUCCESS_URL: ${LICENSE_PAYMENT_SUCCESS_URL:?set an HTTPS URL}
+  LICENSE_PAYMENT_CANCEL_URL: ${LICENSE_PAYMENT_CANCEL_URL:?set an HTTPS URL}
+  PATIENT_PORTAL_ACTIVATION_URL: ${PATIENT_PORTAL_ACTIVATION_URL:?set an HTTPS URL}
+  PATIENT_PORTAL_PAYMENT_SUCCESS_URL: ${PATIENT_PORTAL_PAYMENT_SUCCESS_URL:?set an HTTPS URL}
+  PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:-}
+  STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+  STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+  TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+  TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+  TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+  TWILIO_STATUS_CALLBACK_URL: ${TWILIO_STATUS_CALLBACK_URL:-}
+  TERMII_API_KEY: ${TERMII_API_KEY:-}
+  TERMII_SENDER_ID: ${TERMII_SENDER_ID:-}
+  TERMII_CHANNEL: ${TERMII_CHANNEL:-generic}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USERNAME: ${SMTP_USERNAME:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-}
+  SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+  SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
+  SENDGRID_FROM_EMAIL: ${SENDGRID_FROM_EMAIL:-}
+
+services:
+  api:
+    image: ${API_IMAGE:?set an immutable API image digest}
+    restart: unless-stopped
+    environment: *api-environment
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
+
+  web:
+    image: ${WEB_IMAGE:?set an immutable web image digest}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      EDGE_API_UPSTREAM: http://api:8000
+    ports:
+      - "${WEB_BIND_ADDRESS:-127.0.0.1}:${WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000').then(response => { if (!response.ok) process.exit(1) })"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+
+  sync-worker:
+    image: ${API_IMAGE:?set an immutable API image digest}
+    restart: unless-stopped
+    environment: *api-environment
+    command: ["python", "-m", "app.workers.sync_worker"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  communications-worker:
+    image: ${API_IMAGE:?set an immutable API image digest}
+    restart: unless-stopped
+    environment: *api-environment
+    command: ["python", "-m", "app.workers.communications"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  maintenance-worker:
+    image: ${API_IMAGE:?set an immutable API image digest}
+    restart: unless-stopped
+    environment: *api-environment
+    command: ["python", "-m", "app.workers.maintenance"]
+    depends_on:
+      api:
+        condition: service_healthy

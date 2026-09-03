@@ -1,0 +1,87 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-superstore_local}
+      POSTGRES_USER: ${POSTGRES_USER:-superstore}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - store-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  api:
+    image: ${STORE_IMAGE:-superstore-health-suite:local}
+    build:
+      context: ../../backend
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-superstore}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-superstore_local}
+      AUTO_CREATE_SCHEMA: "false"
+      JWT_SECRET: ${LOCAL_JWT_SECRET:?set LOCAL_JWT_SECRET in .env}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      EDGE_MODE: "true"
+      EDGE_BRANCH_IDS: ${EDGE_BRANCH_IDS:?set EDGE_BRANCH_IDS in .env}
+      EDGE_UPDATE_DIRECTORY: /var/lib/superstore/updates
+      STORE_APP_VERSION: ${STORE_APP_VERSION:-0.1.0}
+    command: ["sh", "-c", "python -m app.db.bootstrap && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    ports:
+      - "${STORE_API_BIND:-127.0.0.1}:8000:8000"
+    volumes:
+      - ./state:/var/lib/superstore/updates
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    image: ${STORE_WEB_IMAGE:-superstore-health-suite-web:local}
+    build:
+      context: ../../frontend
+      args:
+        NEXT_PUBLIC_API_URL: /edge-api
+        EDGE_API_UPSTREAM: http://api:8000
+    restart: unless-stopped
+    ports:
+      - "${STORE_WEB_BIND:-127.0.0.1}:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+
+  edge-agent:
+    image: ${STORE_IMAGE:-superstore-health-suite:local}
+    build:
+      context: ../../backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-superstore}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-superstore_local}
+      EDGE_MODE: "true"
+      EDGE_CLOUD_URL: ${EDGE_CLOUD_URL:?set EDGE_CLOUD_URL in .env}
+      EDGE_NODE_ID: ${EDGE_NODE_ID:?set EDGE_NODE_ID in .env}
+      EDGE_NODE_SECRET: ${EDGE_NODE_SECRET:?set EDGE_NODE_SECRET in .env}
+      EDGE_BRANCH_IDS: ${EDGE_BRANCH_IDS:?set EDGE_BRANCH_IDS in .env}
+      EDGE_AGENT_INTERVAL_SECONDS: ${EDGE_AGENT_INTERVAL_SECONDS:-30}
+      EDGE_BACKUP_DIRECTORY: /var/lib/superstore/backups
+      EDGE_BACKUP_INTERVAL_SECONDS: ${EDGE_BACKUP_INTERVAL_SECONDS:-86400}
+      EDGE_UPDATE_DIRECTORY: /var/lib/superstore/updates
+      STORE_APP_VERSION: ${STORE_APP_VERSION:-0.1.0}
+    command: ["python", "-m", "app.workers.edge_sync_agent"]
+    volumes:
+      - store-backups:/var/lib/superstore/backups
+      - ./state:/var/lib/superstore/updates
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  store-postgres:
+  store-backups:

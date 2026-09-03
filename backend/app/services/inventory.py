@@ -1,0 +1,395 @@
+import uuid
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.accounting import JournalEntry, JournalLine
+from app.models.catalog import Product
+from app.models.inventory import (
+    InventoryWriteOff, ProductBatch, StockBalance, StockCount, StockCountLine, StockMovement,
+    StockTransfer, StockTransferLine,
+)
+from app.models.organization import Branch
+from app.services.common import account, audit, money
+
+LOW_STOCK_QUANTITY = Decimal("10")
+
+
+async def get_balance(db: AsyncSession, tenant_id: uuid.UUID, branch_id: uuid.UUID,
+                      product_id: uuid.UUID):
+    return await db.scalar(select(StockBalance).where(
+        StockBalance.tenant_id == tenant_id, StockBalance.branch_id == branch_id,
+        StockBalance.product_id == product_id))
+
+
+async def allocate_stock_batches(db: AsyncSession, tenant_id: uuid.UUID, branch_id: uuid.UUID,
+                                 product_id: uuid.UUID, quantity: Decimal,
+                                 product: Product | None = None,
+                                 include_expired: bool = False) -> list[dict[str, Any]]:
+    """Allocate sale/write-off stock by FEFO without letting expired stock sell.
+
+    Older receipts and opening balances may be deliberately unbatched.  The
+    unbatched remainder is therefore retained as a distinct allocation rather
+    than pretending it belongs to a batch.  All tracked batches are locked and
+    depleted by earliest expiry first, which keeps the batch ledger, expiry
+    report and sale cost snapshots in agreement.
+    """
+    if quantity <= 0:
+        raise ValueError("allocation quantity must be positive")
+    balance = await db.scalar(select(StockBalance).where(
+        StockBalance.tenant_id == tenant_id, StockBalance.branch_id == branch_id,
+        StockBalance.product_id == product_id).with_for_update())
+    if not balance or Decimal(balance.quantity or 0) < quantity:
+        available = Decimal(balance.quantity or 0) if balance else Decimal("0")
+        raise ValueError(f"insufficient stock: available={available}, requested={quantity}")
+    batches = (await db.scalars(select(ProductBatch).where(
+        ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == branch_id,
+        ProductBatch.product_id == product_id, ProductBatch.quantity > 0,
+    ).order_by(ProductBatch.expiry_date.is_(None), ProductBatch.expiry_date, ProductBatch.created_at)
+        .with_for_update())).all()
+    today = date.today()
+    tracked_quantity = sum((Decimal(batch.quantity or 0) for batch in batches), Decimal("0"))
+    unbatched_quantity = max(Decimal("0"), Decimal(balance.quantity or 0) - tracked_quantity)
+    remaining = quantity
+    allocations: list[dict[str, Any]] = []
+    for batch in batches:
+        if remaining <= 0:
+            break
+        # Expired batches may be written off, but must never be selected by a
+        # sale or a customer return as resellable stock.
+        if not include_expired and batch.expiry_date and batch.expiry_date < today:
+            continue
+        allocated = min(remaining, Decimal(batch.quantity or 0))
+        if allocated:
+            allocations.append({"batch_number": batch.batch_number, "quantity": allocated,
+                                "unit_cost": Decimal(batch.unit_cost or 0),
+                                "expiry_date": batch.expiry_date})
+            remaining -= allocated
+    if remaining and unbatched_quantity:
+        allocated = min(remaining, unbatched_quantity)
+        allocations.append({"batch_number": None, "quantity": allocated,
+                            "unit_cost": Decimal((product.cost_price if product else 0) or 0),
+                            "expiry_date": None})
+        remaining -= allocated
+    if remaining:
+        raise ValueError("insufficient sellable stock; remaining quantity is expired or unavailable")
+    return allocations
+
+
+async def adjust_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
+                       device_id: str, reference_type: str = "offline",
+                       reference_id: uuid.UUID | None = None) -> dict[str, Any]:
+    branch_id = uuid.UUID(str(payload["branch_id"]))
+    product_id = uuid.UUID(str(payload["product_id"]))
+    quantity = Decimal(str(payload["quantity"]))
+    if quantity == 0:
+        raise ValueError("quantity must not be zero")
+    branch = await db.scalar(select(Branch).where(Branch.id == branch_id,
+                                                   Branch.tenant_id == tenant_id))
+    product = await db.scalar(select(Product).where(Product.id == product_id,
+                                                     Product.tenant_id == tenant_id))
+    if not branch or not product or not branch.active or not product.active:
+        raise ValueError("branch or product is not available in this tenant")
+    balance = await get_balance(db, tenant_id, branch_id, product_id)
+    if not balance:
+        balance = StockBalance(tenant_id=tenant_id, branch_id=branch_id,
+                               product_id=product_id, quantity=0)
+        db.add(balance)
+        await db.flush()
+    new_quantity = Decimal(balance.quantity or 0) + quantity
+    if new_quantity < 0:
+        raise ValueError(f"insufficient stock: available={balance.quantity}, requested={abs(quantity)}")
+    balance.quantity = new_quantity
+    batch_number = payload.get("batch_number")
+    movement_cost: Decimal | None = None
+    if batch_number:
+        batch = await db.scalar(select(ProductBatch).where(
+            ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == branch_id,
+            ProductBatch.product_id == product_id, ProductBatch.batch_number == batch_number))
+        if not batch:
+            if quantity < 0:
+                raise ValueError("batch does not exist for this stock deduction")
+            expiry = payload.get("expiry_date")
+            batch = ProductBatch(
+                tenant_id=tenant_id, branch_id=branch_id, product_id=product_id,
+                batch_number=batch_number,
+                expiry_date=date.fromisoformat(expiry) if expiry else None,
+                quantity=0,
+                unit_cost=Decimal(str(payload.get("unit_cost") or product.cost_price)),
+            )
+            db.add(batch)
+            await db.flush()
+        elif quantity > 0 and payload.get("expiry_date"):
+            supplied_expiry = date.fromisoformat(str(payload["expiry_date"]))
+            if batch.expiry_date and batch.expiry_date != supplied_expiry:
+                raise ValueError("batch expiry does not match the existing batch record")
+            if not batch.expiry_date:
+                batch.expiry_date = supplied_expiry
+        batch_quantity = Decimal(batch.quantity or 0) + quantity
+        if batch_quantity < 0:
+            raise ValueError(f"insufficient batch stock: available={batch.quantity}, requested={abs(quantity)}")
+        batch.quantity = batch_quantity
+        movement_cost = Decimal(batch.unit_cost or 0)
+    else:
+        value = payload.get("unit_cost")
+        movement_cost = Decimal(str(value)) if value is not None else Decimal(product.cost_price or 0)
+    movement = StockMovement(
+        tenant_id=tenant_id, branch_id=branch_id, product_id=product_id,
+        quantity=quantity, unit_cost=movement_cost,
+        movement_type=payload.get("movement_type", "adjustment"),
+        batch_number=batch_number, reference_type=reference_type,
+        reference_id=reference_id, reason=payload.get("reason"),
+    )
+    db.add(movement)
+    await db.flush()
+    await audit(db, tenant_id, "stock.adjusted", "stock_movement", str(movement.id), {
+        "product_id": str(product_id), "branch_id": str(branch_id),
+        "quantity": str(quantity), "balance": str(new_quantity),
+    }, device_id)
+    return {"movement_id": str(movement.id), "balance": str(new_quantity),
+            "unit_cost": str(movement_cost or 0)}
+
+
+async def receive_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
+                        device_id: str) -> dict[str, Any]:
+    """Post a controlled non-PO receipt with its balancing accounting entry.
+
+    This is deliberately shared by the live and offline-sync routes so a
+    receipt cannot become inventory-only simply because a cashier was offline.
+    Supplier deliveries still go through PO receiving and must not call this
+    manual-receipt path.
+    """
+    source_reference = str(payload.get("source_reference") or "").strip()
+    reason = str(payload.get("reason") or "").strip()
+    receipt_type = str(payload.get("receipt_type") or "adjustment")
+    if len(source_reference) < 2 or len(reason) < 2:
+        raise ValueError("manual receipts require a source reference and approval note")
+    if receipt_type not in {"opening_balance", "adjustment", "donation"}:
+        raise ValueError("unsupported manual receipt type")
+    quantity = Decimal(str(payload.get("quantity") or 0))
+    if quantity <= 0:
+        raise ValueError("received quantity must be positive")
+    expiry_value = payload.get("expiry_date")
+    if expiry_value:
+        expiry = expiry_value if isinstance(expiry_value, date) else date.fromisoformat(str(expiry_value))
+        if expiry < date.today():
+            raise ValueError("cannot receive already-expired stock")
+    result = await adjust_stock(db, tenant_id, {
+        **payload,
+        "movement_type": receipt_type,
+        "reason": f"{source_reference}: {reason}",
+    }, device_id, "inventory_receipt")
+    amount = money(quantity * Decimal(result["unit_cost"]))
+    journal_id = None
+    if amount:
+        inventory = await account(db, tenant_id, "1200", "Inventory asset", "asset")
+        # 2100 is reserved for PAYE. Keep non-PO stock clearing separate from
+        # tax liabilities so a statutory report can never include inventory.
+        clearing_code = "3100" if receipt_type == "opening_balance" else "2130"
+        clearing_name = ("Opening inventory clearing" if receipt_type == "opening_balance"
+                         else "Inventory receipt clearing")
+        clearing_type = "equity" if receipt_type == "opening_balance" else "liability"
+        clearing = await account(db, tenant_id, clearing_code, clearing_name, clearing_type,
+                                 is_system=receipt_type != "opening_balance",
+                                 allow_manual_posting=receipt_type == "opening_balance")
+        journal = JournalEntry(
+            tenant_id=tenant_id, reference_type="inventory_receipt",
+            reference_id=uuid.UUID(result["movement_id"]),
+            description=f"{receipt_type.replace('_', ' ').title()}: {source_reference}",
+        )
+        db.add(journal)
+        await db.flush()
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id, debit=amount, credit=0))
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=clearing.id, debit=0, credit=amount))
+        journal_id = str(journal.id)
+    await audit(db, tenant_id, "stock.manual_receipt", "stock_movement", result["movement_id"], {
+        "source_reference": source_reference, "receipt_type": receipt_type,
+        "reason": reason, "journal_entry_id": journal_id,
+    }, device_id)
+    return {**result, "journal_entry_id": journal_id}
+
+
+async def write_off_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
+                          user_id: uuid.UUID, device_id: str) -> dict[str, Any]:
+    """Destroy expired/damaged/lost batch stock and post its financial cost."""
+    branch_id = uuid.UUID(str(payload["branch_id"]))
+    product_id = uuid.UUID(str(payload["product_id"]))
+    batch_number = str(payload["batch_number"]).strip()
+    quantity = Decimal(str(payload["quantity"]))
+    if not batch_number or quantity <= 0:
+        raise ValueError("a positive quantity and batch number are required for a write-off")
+    batch = await db.scalar(select(ProductBatch).where(
+        ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == branch_id,
+        ProductBatch.product_id == product_id, ProductBatch.batch_number == batch_number,
+    ).with_for_update())
+    if not batch or Decimal(batch.quantity or 0) < quantity:
+        raise ValueError("write-off quantity exceeds available batch stock")
+    product = await db.scalar(select(Product).where(Product.id == product_id,
+                                                     Product.tenant_id == tenant_id))
+    if not product:
+        raise ValueError("product is not available in this tenant")
+    write_off = InventoryWriteOff(
+        tenant_id=tenant_id, branch_id=branch_id, product_id=product_id,
+        batch_number=batch_number, quantity=quantity, unit_cost=money(batch.unit_cost),
+        amount=money(quantity * Decimal(batch.unit_cost or 0)), reason=payload["reason"],
+        condition=payload.get("condition", "expired"), written_off_by_user_id=user_id,
+    )
+    db.add(write_off)
+    await db.flush()
+    await adjust_stock(db, tenant_id, {
+        "branch_id": str(branch_id), "product_id": str(product_id), "quantity": str(-quantity),
+        "movement_type": "inventory_write_off", "batch_number": batch_number,
+        "reason": payload["reason"],
+    }, device_id, "inventory_write_off", write_off.id)
+    expense = await account(db, tenant_id, "5300", "Expired and damaged stock expense", "expense")
+    inventory = await account(db, tenant_id, "1200", "Inventory asset", "asset")
+    journal = JournalEntry(tenant_id=tenant_id, reference_type="inventory_write_off",
+                           reference_id=write_off.id,
+                           description=f"{write_off.condition.title()} stock write-off: {product.name}")
+    db.add(journal)
+    await db.flush()
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=expense.id,
+                       debit=write_off.amount, credit=0))
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                       debit=0, credit=write_off.amount))
+    await audit(db, tenant_id, "inventory.written_off", "inventory_write_off", str(write_off.id), {
+        "product_id": str(product_id), "stock_code": product.sku, "batch_number": batch_number,
+        "quantity": str(quantity), "unit_cost": str(write_off.unit_cost),
+        "amount": str(write_off.amount), "condition": write_off.condition,
+        "reason": write_off.reason, "journal_entry_id": str(journal.id),
+    }, device_id)
+    return {"write_off_id": str(write_off.id), "quantity": str(quantity),
+            "amount": str(write_off.amount), "journal_entry_id": str(journal.id)}
+
+
+async def transfer_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
+                        device_id: str):
+    source = uuid.UUID(str(payload["source_branch_id"]))
+    destination = uuid.UUID(str(payload["destination_branch_id"]))
+    if source == destination:
+        raise ValueError("source and destination branches must differ")
+    lines = payload.get("lines", [])
+    if not lines:
+        raise ValueError("a transfer requires at least one line")
+    for branch_id in (source, destination):
+        branch = await db.scalar(select(Branch).where(Branch.id == branch_id,
+                                                       Branch.tenant_id == tenant_id))
+        if not branch or not branch.active:
+            raise ValueError("branch is not available in this tenant")
+    transfer = StockTransfer(tenant_id=tenant_id, source_branch_id=source,
+                             destination_branch_id=destination,
+                             reference=payload.get("reference"))
+    db.add(transfer)
+    await db.flush()
+    for line in lines:
+        quantity = Decimal(str(line["quantity"]))
+        if quantity <= 0:
+            raise ValueError("transfer quantity must be positive")
+        product_id = uuid.UUID(str(line["product_id"]))
+        product = await db.scalar(select(Product).where(
+            Product.id == product_id, Product.tenant_id == tenant_id,
+        ))
+        if not product:
+            raise ValueError("product is not available in this tenant")
+        # A transfer must preserve the source batch and its cost.  When an
+        # operator does not nominate a batch, use the same FEFO allocation as
+        # checkout rather than silently moving an untraceable aggregate.
+        if line.get("batch_number"):
+            batch = await db.scalar(select(ProductBatch).where(
+                ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == source,
+                ProductBatch.product_id == product_id,
+                ProductBatch.batch_number == line["batch_number"],
+            ).with_for_update())
+            if not batch:
+                raise ValueError("selected source batch does not exist")
+            allocations = [{
+                "batch_number": line["batch_number"], "quantity": quantity,
+                "expiry_date": batch.expiry_date,
+                "unit_cost": batch.unit_cost,
+            }]
+        else:
+            allocations = await allocate_stock_batches(
+                db, tenant_id, source, product_id, quantity, product,
+            )
+        for allocation in allocations:
+            moved_quantity = Decimal(allocation["quantity"])
+            common = {
+                "product_id": str(product_id), "quantity": str(moved_quantity),
+                "batch_number": allocation["batch_number"], "movement_type": "transfer",
+            }
+            source_movement = await adjust_stock(
+                db, tenant_id, {**common, "branch_id": str(source)},
+                device_id, "stock_transfer", transfer.id,
+            )
+            await adjust_stock(db, tenant_id, {
+                **common, "branch_id": str(destination),
+                "expiry_date": allocation.get("expiry_date"),
+                "unit_cost": allocation.get("unit_cost") or source_movement["unit_cost"],
+            }, device_id, "stock_transfer", transfer.id)
+            db.add(StockTransferLine(transfer_id=transfer.id, product_id=product_id,
+                                     quantity=moved_quantity,
+                                     batch_number=allocation["batch_number"]))
+    await audit(db, tenant_id, "stock.transferred", "stock_transfer", str(transfer.id), {
+        "source_branch_id": str(source), "destination_branch_id": str(destination),
+        "line_count": len(lines),
+    }, device_id)
+    return {"transfer_id": str(transfer.id), "status": transfer.status}
+
+
+async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
+                           device_id: str):
+    branch_id = uuid.UUID(str(payload["branch_id"]))
+    lines = payload.get("lines", [])
+    if not lines:
+        raise ValueError("a stock count requires at least one line")
+    count = StockCount(tenant_id=tenant_id, branch_id=branch_id, notes=payload.get("notes"))
+    db.add(count)
+    await db.flush()
+    for line in lines:
+        product_id = uuid.UUID(str(line["product_id"]))
+        counted = Decimal(str(line["counted_quantity"]))
+        if counted < 0:
+            raise ValueError("counted quantity cannot be negative")
+        balance = await get_balance(db, tenant_id, branch_id, product_id)
+        expected = Decimal(balance.quantity if balance else 0)
+        variance = counted - expected
+        if variance:
+            product = await db.scalar(select(Product).where(
+                Product.id == product_id, Product.tenant_id == tenant_id,
+            ))
+            if not product:
+                raise ValueError("product is not available in this tenant")
+            if variance < 0:
+                # Deplete specific batches for a short count so the physical
+                # count cannot leave positive batch quantities above balance.
+                allocations = await allocate_stock_batches(
+                    db, tenant_id, branch_id, product_id, -variance, product,
+                    include_expired=True,
+                )
+                for allocation in allocations:
+                    await adjust_stock(db, tenant_id, {
+                        "branch_id": str(branch_id), "product_id": str(product_id),
+                        "quantity": str(-Decimal(allocation["quantity"])),
+                        "batch_number": allocation["batch_number"],
+                        "unit_cost": str(allocation["unit_cost"]),
+                        "movement_type": "stock_count", "reason": str(count.id),
+                    }, device_id, "stock_count", count.id)
+            else:
+                # A surplus without a counted batch is intentionally marked
+                # unbatched; receiving it into a fabricated batch would make
+                # a later traceability investigation less reliable.
+                await adjust_stock(db, tenant_id, {
+                    "branch_id": str(branch_id), "product_id": str(product_id),
+                    "quantity": str(variance), "movement_type": "stock_count",
+                    "reason": str(count.id), "unit_cost": str(product.cost_price or 0),
+                }, device_id, "stock_count", count.id)
+        db.add(StockCountLine(stock_count_id=count.id, product_id=product_id,
+                              expected_quantity=expected, counted_quantity=counted,
+                              variance=variance))
+    await audit(db, tenant_id, "stock.count_posted", "stock_count", str(count.id), {
+        "branch_id": str(branch_id), "line_count": len(lines),
+    }, device_id)
+    return {"stock_count_id": str(count.id), "status": count.status}
