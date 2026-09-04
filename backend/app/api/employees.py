@@ -399,7 +399,7 @@ async def list_employees(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "employees.read")
     if branch_id:
         assert_branch_access(actor, branch_id)
@@ -416,7 +416,7 @@ async def staff_directory(
     actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
 ):
     """Unified employment and account view used by People & Access."""
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "employees.read")
     await authorize(db, actor, "users.read")
     return await _directory_records(db, actor)
@@ -427,7 +427,7 @@ async def list_access_roles(
     actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
 ):
     """Roles that may be selected while granting or changing staff access."""
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     roles = (
         await db.scalars(
@@ -454,7 +454,7 @@ async def list_access_permissions(
     actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
 ):
     """Permission catalogue for administrator-managed roles and user overrides."""
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     permissions = (await db.scalars(select(Permission).order_by(Permission.code))).all()
     return [
@@ -473,7 +473,7 @@ async def add_employee(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "employees.manage", request=data.model_dump(mode="json"))
     if data.create_login:
         await authorize(db, actor, "users.manage")
@@ -519,7 +519,7 @@ async def get_employee(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "employees.read")
     await authorize(db, actor, "users.read")
     records = await _directory_records(db, actor)
@@ -536,7 +536,7 @@ async def edit_employee(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "employees.manage")
     employee = await _employee_or_404(db, actor, employee_id, lock=True)
     payload = data.model_dump(exclude_unset=True)
@@ -597,7 +597,7 @@ async def grant_employee_access(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "employees.manage")
     await authorize(db, actor, "users.manage")
     employee = await _employee_or_404(db, actor, employee_id, lock=True)
@@ -618,7 +618,7 @@ async def update_employee_access(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     employee = await _employee_or_404(db, actor, employee_id, lock=True)
     membership = await _membership_for_employee(db, employee)
@@ -693,7 +693,7 @@ async def remove_employee_role(
     db: AsyncSession = Depends(get_db),
 ):
     """Remove the baseline role while preserving any direct user overrides."""
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     employee = await _employee_or_404(db, actor, employee_id, lock=True)
     membership = await _membership_for_employee(db, employee)
@@ -727,7 +727,7 @@ async def list_employee_permission_overrides(
     db: AsyncSession = Depends(get_db),
 ):
     """List direct user grants and denials, including expired records for review."""
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     employee = await _employee_or_404(db, actor, employee_id)
     membership = await _membership_for_employee(db, employee)
@@ -747,7 +747,7 @@ async def set_employee_permission_override(
     db: AsyncSession = Depends(get_db),
 ):
     """Grant or deny one permission directly to a user, optionally until a set time."""
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     employee = await _employee_or_404(db, actor, employee_id, lock=True)
     membership = await _membership_for_employee(db, employee)
@@ -812,7 +812,7 @@ async def revoke_employee_permission_override(
     db: AsyncSession = Depends(get_db),
 ):
     """Revoke a direct user permission; the baseline role is left unchanged."""
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     employee = await _employee_or_404(db, actor, employee_id, lock=True)
     membership = await _membership_for_employee(db, employee)
@@ -852,7 +852,7 @@ async def reset_employee_password(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     employee = await _employee_or_404(db, actor, employee_id, lock=True)
     membership = await _membership_for_employee(db, employee)
@@ -889,7 +889,7 @@ async def revoke_employee_sessions(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     employee = await _employee_or_404(db, actor, employee_id, lock=True)
     membership = await _membership_for_employee(db, employee)

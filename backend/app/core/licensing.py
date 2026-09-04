@@ -57,7 +57,15 @@ async def get_licensed_modules(db: AsyncSession, tenant_id: uuid.UUID) -> list[s
     now = datetime.now(timezone.utc)
     records = (await db.scalars(select(TenantModuleLicense).where(
         TenantModuleLicense.tenant_id == tenant_id))).all()
-    rows = [record for record in records if record.active and record.expires_at > now]
+
+    def _not_expired(expires_at: datetime) -> bool:
+        # SQLite storage round-trips naive datetimes; interpret naive as UTC
+        # so expiry comparisons hold regardless of storage engine.
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        return expires_at > now
+
+    rows = [record for record in records if record.active and _not_expired(record.expires_at)]
     if rows:
         return normalize_licensed_modules([row.module for row in rows])
     # Only pre-annual-license tenants have no entitlement records. Once a

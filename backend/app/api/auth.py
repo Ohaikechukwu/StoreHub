@@ -685,7 +685,7 @@ async def revoke(
 async def list_memberships(
     actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.read")
     rows = (
         await db.execute(
@@ -717,7 +717,7 @@ async def invite_staff(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     for branch_id in data.branch_ids:
         try:
@@ -855,7 +855,7 @@ async def update_membership(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "users.manage")
     membership = await db.scalar(
         select(TenantMembership).where(
@@ -926,7 +926,7 @@ async def update_membership(
 async def list_roles(
     actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "roles.manage")
     roles = await list_roles_service(db, actor.tenant_id)
     return [
@@ -944,7 +944,7 @@ async def list_roles(
 async def list_permissions(
     actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "roles.manage")
     permissions = await list_permissions_service(db)
     return [{"code": item.code, "description": item.description} for item in permissions]
@@ -956,7 +956,7 @@ async def create_role(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "roles.manage")
     try:
         role = await create_role_service(
@@ -1009,7 +1009,7 @@ async def replace_role_permissions(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "roles.manage")
     role = await db.get(Role, role_id)
     if not role or (role.tenant_id not in {None, actor.tenant_id}):
@@ -1041,7 +1041,7 @@ async def get_permissions_for_role(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    assert_user_administration_access(actor)
+    await assert_user_administration_access(db, actor)
     await authorize(db, actor, "roles.manage")
     role = await db.get(Role, role_id)
     if not role or role.tenant_id not in {None, actor.tenant_id}:

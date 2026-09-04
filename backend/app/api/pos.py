@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.authorization import authorize
+from app.core.authorization import authorize, has_permission
 from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
 from app.models.catalog import Product
@@ -62,24 +62,22 @@ def return_number(return_id: uuid.UUID) -> str:
     return f"RET-{str(return_id)[:12].upper()}"
 
 
-def assert_receipt_void_admin(actor: CurrentActor) -> None:
-    """Only administrators may reverse an issued receipt."""
-    if actor.role not in {"owner", "admin", "platform_admin", "platform_super_admin"}:
-        raise HTTPException(403, "only an administrator can void receipts")
+async def assert_receipt_void_admin(db: AsyncSession, actor: CurrentActor) -> None:
+    """Only actors holding the void capability may reverse an issued receipt."""
+    await authorize(db, actor, "pos.receipts.void")
 
 
-def assert_cash_point_admin(actor: CurrentActor) -> None:
-    if actor.role not in {"owner", "admin", "platform_admin", "platform_super_admin"}:
-        raise HTTPException(403, "only an administrator can configure cash points")
+async def assert_cash_point_admin(db: AsyncSession, actor: CurrentActor) -> None:
+    await authorize(db, actor, "pos.cash_points.manage")
 
 
-def can_view_company_sales_history(actor: CurrentActor) -> bool:
+async def can_view_company_sales_history(db: AsyncSession, actor: CurrentActor) -> bool:
     """Company-wide receipt history is reserved for administrators.
 
     A salesperson's POS history is their own transaction record, even when
     they share a branch with other cashiers.
     """
-    return actor.role in {"admin", "platform_admin", "platform_super_admin"}
+    return await has_permission(db, actor, "pos.history.company")
 
 
 async def return_receipt(db: AsyncSession, record: SaleReturn) -> dict:
@@ -109,8 +107,8 @@ async def return_receipt(db: AsyncSession, record: SaleReturn) -> dict:
     }
 
 
-def can_view_company_cash_sessions(actor: CurrentActor) -> bool:
-    return actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"}
+async def can_view_company_cash_sessions(db: AsyncSession, actor: CurrentActor) -> bool:
+    return await has_permission(db, actor, "pos.sessions.company")
 
 
 async def cash_session_summaries(
@@ -360,7 +358,7 @@ async def list_cash_points(branch_id: uuid.UUID, actor: CurrentActor = Depends(c
             "subscription_active": subscription_active,
             "items": [{"id": str(point.id), "number": point.number,
                        "available": point.id not in occupied} for point in points]}
-    if actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"} and tenant:
+    if tenant and await has_permission(db, actor, "pos.terminal_slots.read"):
         point_query = select(CashPoint, Branch).join(
             Branch, Branch.id == CashPoint.branch_id).where(
             CashPoint.tenant_id == actor.tenant_id, CashPoint.active.is_(True))
@@ -401,7 +399,7 @@ async def list_cash_points(branch_id: uuid.UUID, actor: CurrentActor = Depends(c
 async def create_cash_points(data: CashPointCreate, actor: CurrentActor = Depends(current_actor),
                              db: AsyncSession = Depends(get_db)):
     """Create a numbered range of cash points within the tenant's paid capacity."""
-    assert_cash_point_admin(actor)
+    await assert_cash_point_admin(db, actor)
     branch = await db.scalar(select(Branch).where(
         Branch.id == data.branch_id, Branch.tenant_id == actor.tenant_id, Branch.active.is_(True)))
     if not branch:
@@ -448,7 +446,7 @@ async def update_cash_point(cash_point_id: uuid.UUID, data: CashPointUpdate,
                             actor: CurrentActor = Depends(current_actor),
                             db: AsyncSession = Depends(get_db)):
     """Move or unassign an idle terminal without deleting its sales history."""
-    assert_cash_point_admin(actor)
+    await assert_cash_point_admin(db, actor)
     if data.branch_id is None and data.active is None:
         raise HTTPException(422, "provide a destination branch or terminal status")
     point = await db.scalar(select(CashPoint).where(
@@ -563,7 +561,7 @@ async def list_cash_sessions(branch_id: uuid.UUID | None = None, limit: int = 10
         statement = statement.where(CashSession.branch_id == branch_id)
     elif actor.branch_ids:
         statement = statement.where(CashSession.branch_id.in_(actor.branch_ids))
-    if not can_view_company_cash_sessions(actor):
+    if not await can_view_company_cash_sessions(db, actor):
         statement = statement.where(CashSession.operator_id == actor.user_id)
     records = (await db.execute(statement.order_by(CashSession.created_at.desc()).limit(limit))).all()
     summaries = await cash_session_summaries(db, records)
@@ -584,7 +582,7 @@ async def get_cash_session(session_id: uuid.UUID, actor: CurrentActor = Depends(
         raise HTTPException(404, "cash session not found")
     session, _point, _branch, _operator = record
     assert_branch_access(actor, session.branch_id)
-    if not can_view_company_cash_sessions(actor) and session.operator_id != actor.user_id:
+    if not await can_view_company_cash_sessions(db, actor) and session.operator_id != actor.user_id:
         raise HTTPException(403, "cashiers can view only their own terminal sessions")
     summary = (await cash_session_summaries(db, [record]))[session.id]
     sales = (await db.execute(select(Sale, Customer).outerjoin(
@@ -654,7 +652,7 @@ async def list_held_sales(branch_id: uuid.UUID, limit: int = 50,
     statement = select(HeldSale).where(HeldSale.tenant_id == actor.tenant_id,
                                        HeldSale.branch_id == branch_id,
                                        HeldSale.status == "held")
-    if actor.role not in {"owner", "admin", "platform_admin", "platform_super_admin"}:
+    if not await has_permission(db, actor, "sales.held.view_all"):
         statement = statement.where(HeldSale.created_by_user_id == actor.user_id)
     records = (await db.scalars(statement.order_by(HeldSale.created_at.desc()).limit(max(1, min(limit, 100))))).all()
     return [await held_sale_details(db, record) for record in records]
@@ -669,7 +667,7 @@ async def get_held_sale(held_sale_id: uuid.UUID, actor: CurrentActor = Depends(c
     if not record:
         raise HTTPException(404, "held sale not found")
     assert_branch_access(actor, record.branch_id)
-    if actor.role not in {"owner", "admin", "platform_admin", "platform_super_admin"} and record.created_by_user_id != actor.user_id:
+    if not await has_permission(db, actor, "sales.held.manage_all") and record.created_by_user_id != actor.user_id:
         raise HTTPException(403, "cashiers can open only their own held sales")
     return await held_sale_details(db, record)
 
@@ -685,7 +683,7 @@ async def cancel_pos_held_sale(held_sale_id: uuid.UUID, actor: CurrentActor = De
     assert_branch_access(actor, record.branch_id)
     try:
         result = await cancel_held_sale(db, actor.tenant_id, held_sale_id, actor.user_id,
-                                        str(actor.user_id), actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"})
+                                        str(actor.user_id), await has_permission(db, actor, "sales.held.manage_all"))
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
     await db.commit()
@@ -723,7 +721,7 @@ async def void_pos_sale(sale_id: uuid.UUID, data: ReceiptVoid,
                         actor: CurrentActor = Depends(current_actor),
                         db: AsyncSession = Depends(get_db)):
     """Admin-only accounting-safe reversal for an incorrect sales receipt."""
-    assert_receipt_void_admin(actor)
+    await assert_receipt_void_admin(db, actor)
     sale = await db.scalar(select(Sale).where(Sale.id == sale_id, Sale.tenant_id == actor.tenant_id))
     if not sale:
         raise HTTPException(404, "sale receipt not found")
@@ -749,7 +747,7 @@ async def list_return_receipts(branch_id: uuid.UUID | None = None, limit: int = 
     records = (await db.scalars(statement.order_by(SaleReturn.created_at.desc()).limit(limit))).all()
     receipts = [await return_receipt(db, record) for record in records]
     for receipt in receipts:
-        receipt["can_void"] = actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"} and receipt["status"] == "posted"
+        receipt["can_void"] = await has_permission(db, actor, "pos.receipts.void") and receipt["status"] == "posted"
     return receipts
 
 
@@ -763,7 +761,7 @@ async def get_return_receipt(return_id: uuid.UUID, actor: CurrentActor = Depends
         raise HTTPException(404, "return receipt not found")
     assert_branch_access(actor, record.branch_id)
     receipt = await return_receipt(db, record)
-    receipt["can_void"] = actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"} and record.status == "posted"
+    receipt["can_void"] = await has_permission(db, actor, "pos.receipts.void") and record.status == "posted"
     return receipt
 
 
@@ -772,7 +770,7 @@ async def void_return_receipt(return_id: uuid.UUID, data: ReceiptVoid,
                               actor: CurrentActor = Depends(current_actor),
                               db: AsyncSession = Depends(get_db)):
     """Admin-only accounting-safe reversal for an incorrect return receipt."""
-    assert_receipt_void_admin(actor)
+    await assert_receipt_void_admin(db, actor)
     record = await db.scalar(select(SaleReturn).where(
         SaleReturn.id == return_id, SaleReturn.tenant_id == actor.tenant_id))
     if not record:
@@ -864,7 +862,7 @@ async def list_sales(branch_id: uuid.UUID | None = None, limit: int = 50,
         query = query.where(Sale.branch_id == branch_id)
     elif actor.branch_ids:
         query = query.where(Sale.branch_id.in_(actor.branch_ids))
-    if not can_view_company_sales_history(actor):
+    if not await can_view_company_sales_history(db, actor):
         query = query.where(Sale.sold_by_user_id == actor.user_id)
     rows = (await db.execute(query.order_by(Sale.created_at.desc()).limit(limit))).all()
     sales = [sale for sale, _, _ in rows]
@@ -892,7 +890,7 @@ async def list_sales(branch_id: uuid.UUID | None = None, limit: int = 50,
              "customer_number": customer.customer_number if customer else None,
              "sold_by_name": seller.full_name if seller else "Not recorded",
              "status": sale.status, "subtotal": str(sale.subtotal), "discount": str(sale.discount),
-             "can_void": actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"} and sale.status == "posted",
+             "can_void": await has_permission(db, actor, "pos.receipts.void") and sale.status == "posted",
              "returned_total": return_totals.get(sale.id, "0"),
              "total": str(sale.total), "created_at": sale.created_at.isoformat(),
              "line_count": line_summaries.get(sale.id, (0, "0"))[0],

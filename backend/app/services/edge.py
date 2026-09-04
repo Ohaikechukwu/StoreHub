@@ -245,7 +245,7 @@ async def apply_edge_command(db: AsyncSession, node: StoreNode, command_type: st
     if (command_type == "purchasing.invoice_draft.add_line" and not payload.get("product_id")):
         await authorize(db, actor, "catalog.product.create", request=payload)
     if (command_type in {"purchasing.invoice_draft.post", "purchasing.invoice_draft.post_for_receipt"}
-            and actor.role not in {"owner", "admin", "platform_admin", "platform_super_admin"}):
+            and not await has_permission(db, actor, "purchasing.invoice.post")):
         raise ValueError("only an administrator can post a supplier invoice")
     if command_type == "purchasing.invoice_draft.post":
         await authorize(db, actor, "purchasing.receive", request=payload)

@@ -968,8 +968,7 @@ async def emergency_override(data: EmergencyOverrideCreate,
                              db: AsyncSession = Depends(get_db)):
     """Release a named service for immediate care while creating a billing debt."""
     await authorize(db, actor, "hospital.appointments.manage")
-    if actor.role not in {"nurse", "doctor", "owner", "admin", "platform_admin", "hospital_administrator", "platform_super_admin"}:
-        raise HTTPException(403, "only clinical staff may invoke an emergency override")
+    await authorize(db, actor, "hospital.emergency_override")
     if data.service_type == "appointment":
         service = await db.scalar(select(Appointment).where(
             Appointment.id == data.service_id, Appointment.tenant_id == actor.tenant_id))

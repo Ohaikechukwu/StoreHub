@@ -140,10 +140,15 @@ def assert_branch_access(actor: CurrentActor, branch_id: uuid.UUID) -> None:
         raise HTTPException(status_code=403, detail="branch access denied")
 
 
-def assert_user_administration_access(actor: CurrentActor) -> None:
-    """Only designated administrators may inspect or change staff identities."""
-    if actor.role not in {"owner", "admin", "platform_admin", "platform_super_admin"}:
-        raise HTTPException(
-            status_code=403,
-            detail="only an administrator or platform super administrator can manage users",
-        )
+async def assert_user_administration_access(db: AsyncSession, actor: CurrentActor) -> None:
+    """Only actors holding the user-administration capability may manage staff identities.
+
+    Capability-based (role grants live in the RBAC policy tables), so custom
+    roles can be granted staff administration without code changes — and no
+    built-in role can be "forgotten" the way `owner` once was here.
+    """
+    # Imported here: authorization.py imports current_actor from this module,
+    # so a module-level import would be circular.
+    from app.core.authorization import authorize
+
+    await authorize(db, actor, "users.administer")

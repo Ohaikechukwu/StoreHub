@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 from decimal import Decimal
 
 import pytest
@@ -10,6 +11,8 @@ from app import models as _models  # noqa: F401 - registers all tables for the t
 from app.api.platform import assign_tenant_subscription_plan
 from app.api.pos import assert_receipt_void_admin, return_receipt
 from app.core.security import CurrentActor
+from app.models.rbac import Role
+from app.models.user import TenantMembership
 from app.models.accounting import Account, JournalEntry, JournalLine
 from app.models.audit import AuditEvent
 from app.models.base import Base
@@ -46,6 +49,19 @@ async def sale_fixture(db):
     user = User(email=f"staff-{uuid.uuid4().hex[:8]}@example.test", password_hash="test",
                 full_name="Refund staff")
     db.add_all([tenant, user])
+    await db.flush()
+    # Capability checks (e.g. pos.receipts.void) evaluate against the RBAC
+    # tables and module licensing, so a realistic fixture seeds roles, the
+    # settings row enabling modules, and the module licenses themselves.
+    from app.core.authorization import create_default_roles
+    from app.models.licensing import TenantModuleLicense
+    from app.models.organization import TenantSettings
+    await create_default_roles(db, tenant.id)
+    db.add(TenantSettings(tenant_id=tenant.id,
+                          enabled_modules=["store", "inventory", "stock", "accounting"]))
+    for module in ("store", "inventory", "stock", "accounting"):
+        db.add(TenantModuleLicense(tenant_id=tenant.id, module=module, active=True,
+                                   expires_at=datetime(2099, 1, 1)))
     await db.flush()
     branch = Branch(tenant_id=tenant.id, name="Main", code="MAIN")
     product = Product(tenant_id=tenant.id, sku="SKU-1", name="Test item",
@@ -289,18 +305,33 @@ async def test_closing_a_pos_returns_a_session_summary_and_releases_the_terminal
     await engine.dispose()
 
 
-@pytest.mark.parametrize("role", ["owner", "admin", "platform_super_admin"])
-def test_admin_roles_are_allowed_to_void_receipts(role: str):
-    actor = CurrentActor(uuid.uuid4(), uuid.uuid4(), role, set(), {}, {})
-    assert assert_receipt_void_admin(actor) is None
+@pytest.mark.asyncio
+async def test_receipt_void_capability_follows_role_permissions():
+    """Voiding is a capability (`pos.receipts.void`), not a name check."""
+    engine, sessions = await make_session()
+    async with sessions() as db:
+        tenant, user, branch, product, cash_session, sale = await sale_fixture(db)
+        roles = {role.name: role for role in (await db.scalars(select(Role))).all()}
 
+        owner_membership = TenantMembership(tenant_id=tenant.id, user_id=user.id,
+                                            role="owner", role_id=roles["owner"].id, active=True)
+        db.add(owner_membership)
+        await db.flush()
+        owner_actor = CurrentActor(user.id, tenant.id, "owner", set(), {}, {})
+        await assert_receipt_void_admin(db, owner_actor)  # must not raise
 
-@pytest.mark.parametrize("role", ["cashier", "store_manager"])
-def test_non_admin_roles_cannot_void_receipts(role: str):
-    actor = CurrentActor(uuid.uuid4(), uuid.uuid4(), role, set(), {}, {})
-    with pytest.raises(HTTPException, match="only an administrator") as error:
-        assert_receipt_void_admin(actor)
-    assert error.value.status_code == 403
+        cashier = User(email=f"c-{uuid.uuid4().hex[:8]}@example.test", password_hash="x",
+                       full_name="Cashier")
+        db.add(cashier)
+        await db.flush()
+        db.add(TenantMembership(tenant_id=tenant.id, user_id=cashier.id, role="cashier",
+                                role_id=roles["cashier"].id, active=True))
+        await db.flush()
+        cashier_actor = CurrentActor(cashier.id, tenant.id, "cashier", set(), {}, {})
+        with pytest.raises(HTTPException) as error:
+            await assert_receipt_void_admin(db, cashier_actor)
+        assert error.value.status_code == 403
+    await engine.dispose()
 
 
 @pytest.mark.asyncio

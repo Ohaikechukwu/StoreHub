@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.authorization import authorize
+from app.core.authorization import authorize, has_permission
 from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
 from app.models.catalog import Product
@@ -44,14 +44,13 @@ from app.services.purchasing import (
 router = APIRouter(prefix="/purchasing", tags=["purchasing"])
 
 
-def can_open_locked_order(actor: CurrentActor) -> bool:
-    """Only the company owner/admin may inspect a completed, locked PO."""
-    return actor.role in {"owner", "admin", "platform_admin", "platform_super_admin"}
+async def can_open_locked_order(db: AsyncSession, actor: CurrentActor) -> bool:
+    """Only actors holding the locked-PO capability may inspect a completed order."""
+    return await has_permission(db, actor, "purchasing.locked.read")
 
 
-def assert_purchase_order_admin(actor: CurrentActor) -> None:
-    if actor.role not in {"owner", "admin", "platform_admin", "platform_super_admin"}:
-        raise HTTPException(403, "only an administrator can roll back a posted purchase order")
+async def assert_purchase_order_admin(db: AsyncSession, actor: CurrentActor) -> None:
+    await authorize(db, actor, "purchasing.orders.rollback")
 
 
 @router.post("/suppliers")
@@ -220,7 +219,7 @@ async def post_invoice(order_id: uuid.UUID, actor: CurrentActor = Depends(curren
     # This combined route approves the invoice and receives all stock.  An
     # inventory clerk may receive an already posted invoice, but may not use
     # this shortcut to approve one.
-    assert_purchase_order_admin(actor)
+    await assert_purchase_order_admin(db, actor)
     await authorize(db, actor, "purchasing.approve", request={"order_id": str(order_id)})
     await authorize(db, actor, "purchasing.receive", request={"order_id": str(order_id)})
     order = await db.get(PurchaseOrder, order_id)
@@ -241,7 +240,7 @@ async def post_invoice(order_id: uuid.UUID, actor: CurrentActor = Depends(curren
 async def post_invoice_for_later_receipt(order_id: uuid.UUID, actor: CurrentActor = Depends(current_actor),
                                          db: AsyncSession = Depends(get_db)):
     """Post a balanced invoice and wait for a later partial/full stock receipt."""
-    assert_purchase_order_admin(actor)
+    await assert_purchase_order_admin(db, actor)
     await authorize(db, actor, "purchasing.approve", request={"order_id": str(order_id)})
     order = await db.get(PurchaseOrder, order_id)
     if not order or order.tenant_id != actor.tenant_id:
@@ -263,7 +262,7 @@ async def rollback_posted_invoice(order_id: uuid.UUID, data: PurchaseOrderRollba
                                   actor: CurrentActor = Depends(current_actor),
                                   db: AsyncSession = Depends(get_db)):
     """Admin-only correction for an approved invoice that has no receipt yet."""
-    assert_purchase_order_admin(actor)
+    await assert_purchase_order_admin(db, actor)
     order = await db.get(PurchaseOrder, order_id)
     if not order or order.tenant_id != actor.tenant_id:
         raise HTTPException(404, "purchase order not found")
@@ -343,7 +342,7 @@ async def get_order(order_id: uuid.UUID, actor: CurrentActor = Depends(current_a
     if not order:
         raise HTTPException(404, "purchase order not found")
     assert_branch_access(actor, order.branch_id)
-    if order.status == "received" and not can_open_locked_order(actor):
+    if order.status == "received" and not await can_open_locked_order(db, actor):
         raise HTTPException(403, "received purchase orders are locked; only a company administrator can open them")
     lines = (await db.execute(select(PurchaseOrderLine, Product).join(
         Product, Product.id == PurchaseOrderLine.product_id).where(
@@ -382,7 +381,7 @@ async def list_orders(branch_id: uuid.UUID | None = None, status: str | None = N
         query = query.where(PurchaseOrder.branch_id.in_(actor.branch_ids))
     if status:
         query = query.where(PurchaseOrder.status == status)
-    if not can_open_locked_order(actor):
+    if not await can_open_locked_order(db, actor):
         query = query.where(PurchaseOrder.status != "received")
     rows = (await db.execute(query.order_by(PurchaseOrder.created_at.desc()).limit(200))).all()
     return [{"id": str(order.id), "order_number": order.order_number, "branch_id": str(order.branch_id),

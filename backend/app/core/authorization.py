@@ -104,6 +104,24 @@ PERMISSIONS: dict[str, str] = {
     "hospital.billing.post": "Post hospital billing",
     "hospital.billing.approve": "Approve hospital billing",
     "hospital.records.export": "Export clinical records",
+    # Capability codes: management operations previously gated by inline role
+    # allowlists. Every new code is automatically granted to owner/admin and
+    # platform roles via set(PERMISSIONS); custom roles may be granted them
+    # explicitly, and no code may ever be conditionally "forgotten" for one
+    # role again — that drift class is what these codes eliminate.
+    "users.administer": "Administer staff identities, access, and roles",
+    "pos.receipts.void": "Void posted receipts",
+    "pos.cash_points.manage": "Provision and configure POS cash points",
+    "pos.terminal_slots.read": "View the company terminal slot allocation",
+    "pos.history.company": "View company-wide receipt history",
+    "pos.sessions.company": "View company-wide cash sessions",
+    "sales.held.view_all": "View all held sales at a branch",
+    "sales.held.manage_all": "Resume or cancel any cashier's held sale",
+    "purchasing.locked.read": "Inspect completed, locked purchase orders",
+    "purchasing.orders.rollback": "Roll back posted purchase orders",
+    "purchasing.invoice.post": "Post supplier invoices",
+    "billing.purchase": "Purchase subscription licenses for the company",
+    "hospital.emergency_override": "Release a service for emergency care",
 }
 
 DEFAULT_ROLE_PERMISSIONS = {
@@ -125,6 +143,14 @@ def permission_prefixes(*prefixes: str) -> set[str]:
     return {code for code in PERMISSIONS if any(code.startswith(prefix) for prefix in prefixes)}
 
 
+# Management capabilities under the purchasing prefix: prefix-based grants
+# (store_manager, pharmacy_manager) must not pick these up automatically,
+# because under the previous inline role checks they were owner/admin-only.
+PURCHASING_MANAGEMENT_CAPABILITIES = {
+    "purchasing.locked.read", "purchasing.orders.rollback", "purchasing.invoice.post",
+}
+
+
 GLOBAL_ROLE_PERMISSIONS = {
     "platform_super_admin": set(PERMISSIONS),
     # This role is stored globally so the platform owner can assign the same
@@ -133,14 +159,20 @@ GLOBAL_ROLE_PERMISSIONS = {
     # it deliberately does not bypass that tenant's module licences.
     "platform_admin": set(PERMISSIONS),
     "platform_support": {"tenant.read", "users.read", "audit.read", "reports.read"},
+    # Management capabilities (purchasing rollback/locked reads, invoice
+    # posting) are excluded from operational manager roles: those were
+    # owner/admin-only actions under the previous inline role checks, and the
+    # prefix grant must not silently widen them.
     "store_manager": permission_prefixes("catalog.", "inventory.", "sales.", "purchasing.",
-                                          "cash_sessions.", "customers.", "crm.", "reports.") | {"accounting.read"},
+                                          "cash_sessions.", "customers.", "crm.", "reports.")
+    - PURCHASING_MANAGEMENT_CAPABILITIES | {"accounting.read"},
     "store_cashier": {"catalog.branch.read", "sales.create", "sales.discount", "inventory.read",
                        "cash_sessions.open", "cash_sessions.close", "customers.read"},
     "inventory_clerk": {"inventory.read", "inventory.receive", "inventory.adjust",
                          "purchasing.read", "purchasing.receive", "catalog.product.create"},
     "pharmacy_manager": permission_prefixes("catalog.", "inventory.", "sales.", "purchasing.",
-                                             "pharmacy.", "cash_sessions.", "reports.") | {"accounting.read"},
+                                             "pharmacy.", "cash_sessions.", "reports.")
+    - PURCHASING_MANAGEMENT_CAPABILITIES | {"accounting.read"},
     "pharmacist": {"pharmacy.prescriptions.read", "pharmacy.prescriptions.create",
                     "pharmacy.dispense", "pharmacy.dispense.approve", "pharmacy.batches.manage",
                     "inventory.read", "sales.create"},
@@ -152,11 +184,12 @@ GLOBAL_ROLE_PERMISSIONS = {
                "hospital.encounters.read", "hospital.encounters.manage", "hospital.prescriptions.create",
                "hospital.appointments.read", "hospital.appointments.manage", "hospital.lab.read",
                "hospital.lab.order", "hospital.lab.review", "hospital.radiology.order",
+               "hospital.emergency_override",
                "pharmacy.prescriptions.create"},
     "nurse": {"hospital.patients.read", "hospital.encounters.read", "hospital.nursing.document",
               "catalog.branch.read",
               "hospital.appointments.read", "hospital.appointments.manage", "hospital.lab.order",
-              "hospital.admissions.manage"},
+              "hospital.admissions.manage", "hospital.emergency_override"},
     "laboratory_technician": {"hospital.patients.read", "hospital.lab.read", "hospital.lab.perform",
                                "hospital.lab.result.validate"},
     "radiology_technician": {"hospital.patients.read", "hospital.radiology.perform"},
@@ -265,7 +298,30 @@ def permission_assignment_active(expires_at: datetime | None, now: datetime | No
     return expires_at > current_time
 
 
+async def has_permission(db: AsyncSession, actor: CurrentActor, permission_code: str,
+                         resource: dict[str, Any] | None = None,
+                         request: dict[str, Any] | None = None) -> bool:
+    """Return whether the actor holds the permission (module- and branch-aware).
+
+    Same policy evaluation as :func:`authorize` (role assignments, direct
+    membership overrides, deny-wins, module licensing, branch scope) without
+    raising. Used for capability flags embedded in API responses so the UI
+    renders affordances from the same source the API enforces.
+    """
+    try:
+        await _evaluate(db, actor, permission_code, resource, request)
+        return True
+    except HTTPException:
+        return False
+
+
 async def authorize(db: AsyncSession, actor: CurrentActor, permission_code: str,
+                    resource: dict[str, Any] | None = None,
+                    request: dict[str, Any] | None = None) -> None:
+    await _evaluate(db, actor, permission_code, resource, request)
+
+
+async def _evaluate(db: AsyncSession, actor: CurrentActor, permission_code: str,
                     resource: dict[str, Any] | None = None,
                     request: dict[str, Any] | None = None) -> None:
     membership = await db.scalar(select(TenantMembership).where(
@@ -282,6 +338,10 @@ async def authorize(db: AsyncSession, actor: CurrentActor, permission_code: str,
             ("catalog.product.", "store"),
             ("accounting.", "accounting"), ("expenses.", "accounting"),
             ("payroll.", "accounting"),
+            # Capability codes route to their feature module for licensing.
+            # users.* is core tenancy (staff administration is not a paid
+            # module); pos.* and billing.* belong to the retail module.
+            ("pos.", "store"), ("billing.", "store"),
         ) if permission_code.startswith(prefix)), None)
     if module:
         await require_module_access(

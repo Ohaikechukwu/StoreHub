@@ -179,8 +179,7 @@ async def payment_providers():
 @router.post("/checkout")
 async def create_checkout(data: LicenseCheckoutCreate, actor: CurrentActor = Depends(current_actor),
                           db: AsyncSession = Depends(get_db)):
-    if actor.role not in {"owner", "admin", "platform_admin", "platform_super_admin"}:
-        raise HTTPException(403, "only an administrator can purchase licenses")
+    await authorize(db, actor, "billing.purchase")
     try:
         plan_id = uuid.UUID(data.plan_id)
     except ValueError as error:
