@@ -63,16 +63,34 @@ object-storage credentials.
 
 Platform administrators create a release with an immutable image reference
 (`image@sha256:...`), publish it, and explicitly assign only selected nodes via
-the edge release API. Assignment stages a descriptor at
+the edge release API. Assignment stages a signed descriptor at
 `state/pending-release.json`; it does not download images, change `.env`,
-restart containers, or update another node.
+restart containers, or update another node. The descriptor is HMAC-signed with
+the node's enrollment secret (the cloud stores only its hash; the agent
+re-derives the same key locally), and the agent refuses to stage any release
+whose signature does not verify — tampering or injection dies on the node.
 
-After review and local approval, an operator runs
-`bash ./apply-staged-release.sh`. The script pins `STORE_IMAGE` and
-`STORE_APP_VERSION`, pulls only the API/agent image, and restarts those services.
-The newly running agent then reports the release as applied. This enables a
-canary node, health verification, and a deliberate rollout before assigning the
-release elsewhere.
+After review and local approval, an operator runs `bash ./apply-staged-release.sh`.
+The script:
+
+1. saves the currently running image and version to `state/previous-release.json`
+   before changing anything;
+2. pins `STORE_IMAGE` and `STORE_APP_VERSION`, pulls only the API/agent image,
+   and restarts those services under `docker compose up -d --wait`;
+3. treats the release as successful only when the API healthcheck actually
+   passes (default 180s budget, override with `HEALTH_TIMEOUT=...`);
+4. automatically restores the previous image if the health gate fails.
+
+If a release misbehaves after a nominally successful apply, revert manually
+with `bash ./apply-staged-release.sh --rollback`. The newly running agent then
+reports the release (or rollback) to the cloud. This enables a canary node,
+health verification, and a deliberate rollout before assigning the release
+elsewhere.
+
+Transport security: the agent refuses to start — and refuses every request —
+when `EDGE_CLOUD_URL` is not `https`, and rejects any non-HTTPS backup upload
+URL. The node's enrollment secret and full customer/clinical dataset cross
+this connection; plaintext is never acceptable.
 
 Do not yet treat this as a complete production local replacement for every
 cloud business write.

@@ -2,6 +2,12 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-superstore_local}
       POSTGRES_USER: ${POSTGRES_USER:-superstore}
@@ -19,6 +25,8 @@ services:
     build:
       context: ../../backend
     restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1.5
     environment:
       ENVIRONMENT: production
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-superstore}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-superstore_local}
@@ -51,17 +59,28 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    mem_limit: 768m
+    # The web service serves Next.js on 3000; the prior check probed the API
+    # port inside the web container and could never pass.
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 15s
       timeout: 5s
       retries: 8
+      start_period: 30s
+    logging: &web_logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   edge-agent:
     image: ${STORE_IMAGE:-superstore-health-suite:local}
     build:
       context: ../../backend
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.5
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-superstore}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-superstore_local}
       EDGE_MODE: "true"

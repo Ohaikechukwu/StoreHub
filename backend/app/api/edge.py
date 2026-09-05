@@ -54,6 +54,7 @@ from app.services.edge import (
     hash_node_secret,
     new_node_secret,
     payload_hash,
+    sign_release_payload,
 )
 from app.services.store_node_readiness import offline_node_readiness
 
@@ -327,7 +328,11 @@ async def assign_store_node_release(
         node.update_status = "offered"
         node.update_status_at = datetime.now(timezone.utc)
         node.update_error = None
-        await queue_node_message(db, node, "release.available", payload)
+        # Sign per node, keyed by the node's stored secret hash. The agent
+        # derives the identical key from its plaintext enrollment secret
+        # (hash_node_secret), so release injection/tampering dies on the node.
+        signed_payload = {**payload, "signature": sign_release_payload(payload, node.secret_hash)}
+        await queue_node_message(db, node, "release.available", signed_payload)
     await db.commit()
     return {"release": release_response(release), "assigned_node_ids": [str(node.id) for node in nodes]}
 

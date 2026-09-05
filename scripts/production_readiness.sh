@@ -29,6 +29,10 @@ if [[ "${AUTO_CREATE_SCHEMA:-}" == "false" ]]; then pass "AUTO_CREATE_SCHEMA=fal
 
 if [[ "${DATABASE_URL:-}" == postgresql+asyncpg://* || "${DATABASE_URL:-}" == postgresql://* ]]; then pass "DATABASE_URL uses PostgreSQL"; else fail "DATABASE_URL must use production PostgreSQL"; fi
 require_not_default JWT_SECRET "change-this-secret-before-production"
+# Both compose defaults must fail the check: the cloud yml uses the first,
+# the store-node and historical dev compose files used the second.
+require_not_default JWT_SECRET "local-development-only-change-before-production"
+require_not_default JWT_SECRET "change-this-compose-secret-before-production"
 jwt_secret="${JWT_SECRET:-}"
 if [[ ${#jwt_secret} -ge 32 ]]; then pass "JWT_SECRET has at least 32 characters"; else fail "JWT_SECRET must have at least 32 characters"; fi
 require_value MFA_ENCRYPTION_KEY

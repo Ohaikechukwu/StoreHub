@@ -34,13 +34,32 @@ def configured() -> bool:
     return bool(settings.edge_cloud_url and settings.edge_node_id and settings.edge_node_secret)
 
 
+def require_secure_transport() -> None:
+    """The node secret and all replicated business data cross the public
+    internet to reach the cloud; plaintext HTTP is never acceptable."""
+    target = urlsplit(settings.edge_cloud_url)
+    if target.scheme != "https":
+        raise RuntimeError(
+            "EDGE_CLOUD_URL must use https — the store node sends its enrollment "
+            "secret and customer data over this connection")
+
+
 def staged_release_path() -> Path:
     return Path(settings.edge_update_directory) / "pending-release.json"
 
 
 def stage_release(payload: dict) -> None:
-    required = {"release_id", "version", "image_ref"}
-    if not required.issubset(payload) or "@sha256:" not in str(payload["image_ref"]):
+    unsigned = {key: value for key, value in payload.items() if key != "signature"}
+    signature = str(payload.get("signature") or "")
+    # The cloud signs the release descriptor keyed by this node's stored
+    # secret hash; the agent derives the identical key from its plaintext
+    # enrollment secret. A tampered or injected release cannot stage.
+    from app.services.edge import hash_node_secret, verify_release_signature
+    if not signature or not verify_release_signature(unsigned, signature,
+                                                     hash_node_secret(settings.edge_node_secret)):
+        raise ValueError("release signature is missing or invalid")
+    if not {"release_id", "version", "image_ref"}.issubset(unsigned) or \
+            "@sha256:" not in str(unsigned["image_ref"]):
         raise ValueError("cloud release payload is incomplete or not immutable")
     path = staged_release_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -174,7 +193,12 @@ def sha256_file(path: Path) -> str:
 def put_file(upload_url: str, path: Path, headers: dict[str, str]) -> None:
     """Upload without loading a potentially large PostgreSQL dump into memory."""
     target = urlsplit(upload_url)
-    connection_type = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    if target.scheme != "https":
+        # The dump contains the full local customer/clinical dataset. A
+        # compromised exchange response must not be able to downgrade the
+        # upload to plaintext by supplying an http:// URL.
+        raise ValueError("backup upload URL must use https")
+    connection_type = http.client.HTTPSConnection
     connection = connection_type(target.hostname, target.port, timeout=120)
     request_path = target.path + (f"?{target.query}" if target.query else "")
     try:
@@ -290,6 +314,7 @@ async def apply_remote_messages(messages: list[dict]) -> None:
 
 
 def post_json(path: str, payload: dict) -> dict:
+    require_secure_transport()
     request = urllib.request.Request(
         f"{settings.edge_cloud_url.rstrip('/')}{path}",
         data=json.dumps(payload).encode("utf-8"),
@@ -305,6 +330,7 @@ def post_json(path: str, payload: dict) -> dict:
 
 
 def get_json(path: str) -> dict:
+    require_secure_transport()
     request = urllib.request.Request(
         f"{settings.edge_cloud_url.rstrip('/')}{path}",
         headers={"X-Store-Node-ID": settings.edge_node_id,
@@ -371,6 +397,11 @@ async def run_once() -> None:
 async def run_forever() -> None:
     if not configured():
         logger.error("edge agent is not configured; refusing to start")
+        return
+    try:
+        require_secure_transport()
+    except RuntimeError as error:
+        logger.error("%s", error)
         return
     while True:
         try:

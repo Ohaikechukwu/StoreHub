@@ -49,6 +49,28 @@ def payload_hash(payload: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def sign_release_payload(payload: dict, node_secret: str) -> str:
+    """HMAC over the canonical release descriptor, keyed by the node secret.
+
+    The agent holds the same secret and verifies before staging, so a tampered
+    or injected release message (wrong digest, replayed descriptor, malicious
+    image_ref) is rejected on the node even if the exchange channel itself is
+    fooled. The key material never crosses the wire.
+    """
+    import hashlib
+    import hmac as hmac_module
+    import json
+
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hmac_module.new(node_secret.encode("utf-8"), canonical.encode("utf-8"),
+                           hashlib.sha256).hexdigest()
+
+
+def verify_release_signature(payload: dict, signature: str, node_secret: str) -> bool:
+    expected = sign_release_payload(payload, node_secret)
+    return secrets.compare_digest(expected, str(signature or ""))
+
+
 async def current_store_node(
     node_key: Annotated[str, Header(alias="X-Store-Node-ID")],
     node_secret: Annotated[str, Header(alias="X-Store-Node-Secret")],
