@@ -15,7 +15,7 @@ from app.models.security import AuthSession
 from app.models.security import AuthEvent
 from app.core.config import settings
 from app.models.user import TenantMembership, User
-from app.services.mfa import verify_totp
+from app.services.mfa import verify_totp, verify_totp_replay_safe
 from app.services.mfa_crypto import decrypt_mfa_secret
 
 
@@ -38,8 +38,18 @@ async def authenticate_user(db: AsyncSession, tenant_public_id: uuid.UUID, email
         await db.commit()
         raise HTTPException(429, "account temporarily locked")
     password_valid = bool(user and verify_password(password, user.password_hash))
-    otp_valid = bool(user and (not user.mfa_enabled or
-                               verify_totp(decrypt_mfa_secret(user.mfa_secret), otp)))
+    otp_counter = None
+    if user and user.mfa_enabled:
+        attributes = dict(user.attributes or {})
+        otp_valid, otp_counter = verify_totp_replay_safe(
+            decrypt_mfa_secret(user.mfa_secret), otp, attributes.get("mfa_last_used_counter"))
+        if otp_valid and otp_counter is not None:
+            # Consume the code's time slot so a captured code cannot be
+            # replayed inside the drift window.
+            attributes["mfa_last_used_counter"] = otp_counter
+            user.attributes = attributes
+    else:
+        otp_valid = bool(user)
     if (not tenant or not user or not user.active or not (membership or platform_membership)
             or (not tenant.active and not platform_membership)
             or not password_valid or not otp_valid):

@@ -991,7 +991,7 @@ async def pay_clinical_invoice(db: AsyncSession, tenant_id: uuid.UUID,
                                receipt_account_name: str = "Cash",
                                receipt_account_type: str = "asset"):
     invoice = await db.scalar(select(ClinicalInvoice).where(
-        ClinicalInvoice.id == invoice_id, ClinicalInvoice.tenant_id == tenant_id))
+        ClinicalInvoice.id == invoice_id, ClinicalInvoice.tenant_id == tenant_id).with_for_update())
     if payment_journal_id:
         existing_journal = await db.get(JournalEntry, uuid.UUID(str(payment_journal_id)))
         if existing_journal:

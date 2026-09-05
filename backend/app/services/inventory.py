@@ -348,6 +348,7 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
     count = StockCount(tenant_id=tenant_id, branch_id=branch_id, notes=payload.get("notes"))
     db.add(count)
     await db.flush()
+    variance_cost = Decimal("0")
     for line in lines:
         product_id = uuid.UUID(str(line["product_id"]))
         counted = Decimal(str(line["counted_quantity"]))
@@ -370,6 +371,7 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
                     include_expired=True,
                 )
                 for allocation in allocations:
+                    variance_cost -= Decimal(allocation["quantity"]) * Decimal(allocation["unit_cost"] or 0)
                     await adjust_stock(db, tenant_id, {
                         "branch_id": str(branch_id), "product_id": str(product_id),
                         "quantity": str(-Decimal(allocation["quantity"])),
@@ -381,6 +383,8 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
                 # A surplus without a counted batch is intentionally marked
                 # unbatched; receiving it into a fabricated batch would make
                 # a later traceability investigation less reliable.
+                surplus_cost = variance * Decimal(product.cost_price or 0)
+                variance_cost += surplus_cost
                 await adjust_stock(db, tenant_id, {
                     "branch_id": str(branch_id), "product_id": str(product_id),
                     "quantity": str(variance), "movement_type": "stock_count",
@@ -389,7 +393,32 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
         db.add(StockCountLine(stock_count_id=count.id, product_id=product_id,
                               expected_quantity=expected, counted_quantity=counted,
                               variance=variance))
+    # Count variances move asset value, so they must hit the ledger like every
+    # other stock mutation: shortage expenses the inventory, surplus credits
+    # it. Without this, the trial balance silently diverges from the shelf.
+    variance_cost = money(variance_cost)
+    if variance_cost:
+        shrinkage = await account(db, tenant_id, "5300", "Expired and damaged stock expense", "expense")
+        inventory = await account(db, tenant_id, "1200", "Inventory asset", "asset")
+        journal = JournalEntry(tenant_id=tenant_id, reference_type="stock_count",
+                               reference_id=count.id,
+                               description=f"Stock count variance: {count.notes or 'count'}")
+        db.add(journal)
+        await db.flush()
+        if variance_cost > 0:
+            # Net surplus: inventory value increased.
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                               debit=variance_cost, credit=0))
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=shrinkage.id,
+                               debit=0, credit=variance_cost))
+        else:
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=shrinkage.id,
+                               debit=-variance_cost, credit=0))
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                               debit=0, credit=-variance_cost))
     await audit(db, tenant_id, "stock.count_posted", "stock_count", str(count.id), {
         "branch_id": str(branch_id), "line_count": len(lines),
+        "variance_cost": str(variance_cost), "journal_entry_id": str(journal.id) if variance_cost else None,
     }, device_id)
-    return {"stock_count_id": str(count.id), "status": count.status}
+    return {"stock_count_id": str(count.id), "status": count.status,
+            "variance_cost": str(variance_cost)}

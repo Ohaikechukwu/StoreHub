@@ -29,6 +29,28 @@ def verify_totp(secret: str | None, code: str | None, window: int = 1) -> bool:
                for offset in range(-window, window + 1))
 
 
+def verify_totp_replay_safe(secret: str | None, code: str | None,
+                            last_used_counter: int | None,
+                            window: int = 1) -> tuple[bool, int | None]:
+    """Verify a TOTP and return (ok, counter_to_record).
+
+    A code is rejected when its 30-second slot is at or before the last
+    successfully consumed slot, so a captured code cannot be replayed within
+    the drift window. Returns the matched counter on success so callers can
+    persist it; ``last_used_counter`` comes from user attributes.
+    """
+    if not secret or not code or not code.isdigit() or len(code) != 6:
+        return False, None
+    counter = int(time.time() // 30)
+    for offset in range(-window, window + 1):
+        candidate = counter + offset
+        if candidate <= (last_used_counter or 0):
+            continue
+        if hmac.compare_digest(_hotp(secret, candidate), code):
+            return True, candidate
+    return False, None
+
+
 def otpauth_uri(secret: str, account: str, issuer: str) -> str:
     from urllib.parse import quote
     label = quote(f"{issuer}:{account}")

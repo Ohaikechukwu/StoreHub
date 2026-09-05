@@ -73,11 +73,20 @@ async def activate_payment(db: AsyncSession, payment: LicensePayment) -> None:
         if tenant and plan:
             configured_points = await db.scalar(select(func.count(CashPoint.id)).where(
                 CashPoint.tenant_id == tenant.id, CashPoint.active.is_(True)))
-            if plan.cash_point_limit < int(configured_points or 0):
-                raise ValueError(
-                    f"{plan.name} cannot be activated because this company has "
-                    f"{int(configured_points or 0)} active POS terminals"
-                )
+            over_limit = plan.cash_point_limit < int(configured_points or 0)
+            if over_limit:
+                # Money has already moved when this runs (webhook/verify path),
+                # so raising would strand a paid customer in a webhook retry
+                # loop. Grandfather the entitlement at the configured count:
+                # the checkout-time check is the real gate, so reaching here
+                # means terminals were provisioned between checkout and
+                # payment — a support matter, not a payment failure.
+                await audit(db, payment.tenant_id, "billing.plan_grandfathered_over_limit",
+                            "license_payment", str(payment.id), {
+                                "reference": payment.reference,
+                                "plan_cash_point_limit": plan.cash_point_limit,
+                                "configured_points": int(configured_points or 0),
+                            }, str(payment.user_id))
             tenant.license_plan_id = plan.id
             tenant.license_plan_expires_at = expiry
             tenant.cash_point_limit = plan.cash_point_limit

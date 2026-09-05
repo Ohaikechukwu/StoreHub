@@ -14,6 +14,7 @@ from app.core.config import settings
 from app.core.request_context import set_audit_actor
 from app.db.session import get_db
 from app.models.organization import Employee, Tenant
+from app.models.security import AuthSession
 from app.models.user import TenantMembership, User
 
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -84,8 +85,19 @@ async def current_actor(
             raise ValueError("not an access token")
         user_id = uuid.UUID(claims["sub"])
         tenant_id = uuid.UUID(claims["tenant_id"])
+        session_id = str(claims.get("sid") or "")
     except (JWTError, KeyError, ValueError, TypeError) as error:
         raise HTTPException(status_code=401, detail="invalid access token") from error
+    if session_id:
+        # Logout, password resets, and admin revocations all set revoked_at.
+        # Without this check a stolen/revoked access token would keep working
+        # for up to its full 30-minute TTL.
+        session = await db.scalar(select(AuthSession.session_id).where(
+            AuthSession.session_id == session_id,
+            AuthSession.revoked_at.is_(None),
+        ))
+        if not session:
+            raise HTTPException(status_code=401, detail="session revoked")
     user = await db.get(User, user_id)
     membership = await db.scalar(select(TenantMembership).where(
         TenantMembership.user_id == user_id, TenantMembership.tenant_id == tenant_id,

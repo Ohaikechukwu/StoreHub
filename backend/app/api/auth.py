@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from jose import JWTError, jwt
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import authorize, create_default_roles
@@ -43,7 +43,7 @@ from app.schemas.auth import (
     StaffInvite,
     TokenResponse,
 )
-from app.schemas.mfa import MfaCode, MfaSetupResponse
+from app.schemas.mfa import MfaCode, MfaManagementCode, MfaSetupResponse
 from app.services.audit import audit
 from app.services.auth import (
     authenticate_user,
@@ -55,7 +55,7 @@ from app.services.auth import (
 )
 from app.services.auth import change_password as change_password_service
 from app.services.employee import create_employee
-from app.services.mfa import generate_secret, otpauth_uri, verify_totp
+from app.services.mfa import generate_secret, otpauth_uri, verify_totp, verify_totp_replay_safe
 from app.services.mfa_crypto import decrypt_mfa_secret, encrypt_mfa_secret
 from app.services.rbac import create_permission as create_permission_service
 from app.services.rbac import create_role as create_role_service
@@ -345,13 +345,37 @@ async def login(data: LoginRequest, response: Response, db: AsyncSession = Depen
             "tenant_public_id": str(data.tenant_public_id)}
 
 
+async def _require_mfa_step_up(db: AsyncSession, user: User, password: str | None,
+                               code: str | None) -> None:
+    """Re-enrolling over or removing an active device must prove both factors.
+
+    A bearer token alone (30-minute theft window) must not let an attacker
+    swap the authenticator; require the account password and a fresh,
+    non-replayed TOTP from the currently enrolled secret.
+    """
+    if not password or not verify_password(password, user.password_hash):
+        raise HTTPException(403, "password confirmation required to change MFA")
+    attributes = dict(user.attributes or {})
+    ok, counter = verify_totp_replay_safe(
+        decrypt_mfa_secret(user.mfa_secret), code, attributes.get("mfa_last_used_counter"))
+    if not ok:
+        raise HTTPException(403, "a valid current MFA code is required to change MFA")
+    attributes["mfa_last_used_counter"] = counter
+    user.attributes = attributes
+
+
 @router.post("/mfa/setup", response_model=MfaSetupResponse)
 async def setup_mfa(
+    data: MfaManagementCode | None = None,
     actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
 ):
     user = await db.get(User, actor.user_id)
     if not user:
         raise HTTPException(404, "user not found")
+    if user.mfa_enabled:
+        # Overwriting an active device is a step-up action.
+        await _require_mfa_step_up(db, user, data.password if data else None,
+                                   data.code if data else None)
     secret = generate_secret()
     user.mfa_secret = encrypt_mfa_secret(secret)
     await db.commit()
@@ -376,11 +400,13 @@ async def enable_mfa(
 
 @router.post("/mfa/disable")
 async def disable_mfa(
-    data: MfaCode, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
+    data: MfaManagementCode, actor: CurrentActor = Depends(current_actor),
+    db: AsyncSession = Depends(get_db)
 ):
     user = await db.get(User, actor.user_id)
-    if not user or not verify_totp(decrypt_mfa_secret(user.mfa_secret), data.code):
+    if not user:
         raise HTTPException(400, "invalid MFA code")
+    await _require_mfa_step_up(db, user, data.password, data.code)
     user.mfa_enabled = False
     user.mfa_secret = None
     await db.commit()
@@ -494,6 +520,28 @@ async def audit_events(
     return response
 
 
+async def revoke_session_chain(db: AsyncSession, user_id: uuid.UUID, session_id: str) -> None:
+    """Revoke a rotated session family: the session plus its replaced_by descendants.
+
+    The ``replaced_by`` column points parent -> child, so the walk follows it
+    forward. A bound on iterations guards against a corrupted cycle.
+    """
+    now = datetime.now(timezone.utc)
+    current = session_id
+    for _ in range(64):  # chain depth guard: 64 rotations is already absurd
+        await db.execute(update(AuthSession).where(
+            AuthSession.session_id == current,
+            AuthSession.revoked_at.is_(None),
+        ).values(revoked_at=now))
+        child = await db.scalar(select(AuthSession.replaced_by).where(
+            AuthSession.session_id == current,
+            AuthSession.user_id == user_id,
+        ))
+        if not child:
+            break
+        current = child
+
+
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh(request: Request, response: Response, data: RefreshRequest | None = None,
                   db: AsyncSession = Depends(get_db)):
@@ -521,6 +569,23 @@ async def refresh(request: Request, response: Response, data: RefreshRequest | N
         )
     )
     if not session or session.expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
+        # A valid signature on an already-rotated session means replay — the
+        # legitimate owner rotated past this token, so whoever presents it
+        # holds a stale secret. Treat compromise of the chain as the default
+        # explanation and revoke every descendant of that session.
+        replayed = await db.scalar(
+            select(AuthSession).where(
+                AuthSession.session_id == session_id,
+                AuthSession.revoked_at.is_not(None),
+            )
+        )
+        if replayed:
+            await revoke_session_chain(db, user_id, session_id)
+            db.add(AuthEvent(user_id=user_id, tenant_id=tenant_id,
+                             event_type="refresh_token_reuse_detected", success=False,
+                             ip_address=request.client.host if request.client else None,
+                             reason=f"revoked session {session_id[:12]} replayed"))
+            await db.commit()
         raise HTTPException(401, "refresh session is invalid or revoked")
     tokens = await rotate_authenticated_session(db, membership, user.id, session)
     await db.commit()
