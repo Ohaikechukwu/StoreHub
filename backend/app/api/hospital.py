@@ -572,7 +572,7 @@ async def create_medication_administration(data: MedicationAdministrationCreate,
         raise HTTPException(404, "patient not found")
     record = MedicationAdministration(tenant_id=actor.tenant_id, **data.model_dump())
     db.add(record); await db.commit()
-    return {"id": str(record.id), "thread_id": str(thread_id), "status": record.status}
+    return {"id": str(record.id), "status": record.status}
 
 
 @router.get("/medications/administrations")

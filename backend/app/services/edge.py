@@ -11,7 +11,7 @@ from fastapi import Depends, Header, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.authorization import authorize
+from app.core.authorization import authorize, has_permission
 from app.core.request_context import set_audit_actor
 from app.core.security import CurrentActor
 from app.db.session import get_db

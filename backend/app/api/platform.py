@@ -164,7 +164,6 @@ async def tenant_operating_mode_response(db: AsyncSession, tenant: Tenant) -> di
         StoreNode.active.is_(True),
     ))).all()
     count = len(nodes)
-    heartbeat_cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
     readiness = [offline_node_readiness(node) for node in nodes]
     healthy_nodes = [node for node, evidence in zip(nodes, readiness)
                      if evidence["requirements"]["recent_healthy_heartbeat"]]

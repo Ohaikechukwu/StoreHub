@@ -143,7 +143,7 @@ async def upsert_compensation(db: AsyncSession, tenant_id: uuid.UUID,
     ).limit(1))
     if overlap:
         raise ValueError("an active compensation record already covers this employee and date range")
-    record = EmployeeCompensation(tenant_id=tenant_id, employee_id=employee_id, **{
+    record = EmployeeCompensation(tenant_id=tenant_id, **{
         **payload, "employee_id": employee_id, "effective_from": effective_from, "effective_to": effective_to,
     })
     db.add(record)

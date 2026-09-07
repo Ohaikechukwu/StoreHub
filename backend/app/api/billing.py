@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.authorization import authorize
 from app.core.config import settings
 from app.core.security import CurrentActor, current_actor, require_platform_super_admin
 from app.db.session import get_db
