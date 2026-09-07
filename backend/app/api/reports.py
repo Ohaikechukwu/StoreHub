@@ -26,7 +26,7 @@ async def require_report_module(db: AsyncSession, actor: CurrentActor, module: s
         TenantMembership.user_id == actor.user_id,
         TenantMembership.active.is_(True)))
     await require_module_access(db, actor.tenant_id, module, membership,
-                                actor.role == "platform_super_admin")
+                                actor.is_platform_super_admin)
 
 
 async def _can(db: AsyncSession, actor: CurrentActor, permission: str) -> bool:

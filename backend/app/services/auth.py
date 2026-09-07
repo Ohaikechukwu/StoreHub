@@ -8,7 +8,12 @@ from fastapi import HTTPException
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import hash_password, issue_token_pair, verify_password
+from app.core.security import (
+    actor_is_platform_super_admin,
+    hash_password,
+    issue_token_pair,
+    verify_password,
+)
 from app.models.organization import Tenant
 from app.models.rbac import Role
 from app.models.security import AuthSession
@@ -28,10 +33,17 @@ async def authenticate_user(db: AsyncSession, tenant_public_id: uuid.UUID, email
         TenantMembership.tenant_id == tenant.id if tenant else None,
         TenantMembership.user_id == user.id if user else None,
         TenantMembership.active.is_(True))) if tenant and user else None
-    platform_membership = await db.scalar(select(TenantMembership).where(
-        TenantMembership.user_id == user.id if user else None,
-        TenantMembership.role == "platform_super_admin",
-        TenantMembership.active.is_(True))) if user else None
+    platform_membership = None
+    if user:
+        # Identity-based: the membership must carry the seeded *global*
+        # platform Role (by role_id), not merely a role whose name says
+        # platform_super_admin — a tenant-local role can share the name.
+        candidate = await db.scalar(select(TenantMembership).where(
+            TenantMembership.user_id == user.id,
+            TenantMembership.role == "platform_super_admin",
+            TenantMembership.active.is_(True)))
+        if candidate and await actor_is_platform_super_admin(db, candidate):
+            platform_membership = candidate
     now = datetime.now(timezone.utc)
     if user and user.locked_until and user.locked_until.replace(tzinfo=timezone.utc) > now:
         await _record_auth_event(db, user, tenant, "login_locked", False, ip_address, "account locked")
@@ -61,7 +73,9 @@ async def authenticate_user(db: AsyncSession, tenant_public_id: uuid.UUID, email
                                      "invalid credentials or MFA code")
             await db.commit()
         raise HTTPException(401, "invalid credentials")
-    platform_access = bool(platform_membership and platform_membership.role == "platform_super_admin")
+    # platform_membership was already identity-verified above, so the role
+    # string here is backed by the global platform Role row.
+    platform_access = platform_membership is not None
     # The global control plane has a distinct sign-in intent.  A normal owner
     # of the Platform tenant may still sign in to its tenant workspace at
     # /t/<tenant-public-id>/login, but never to /a/<tenant-public-id>/login.

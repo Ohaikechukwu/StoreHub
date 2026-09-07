@@ -11,6 +11,7 @@ from app.core.authorization import seed_global_roles
 from app.core.security import hash_password
 from app.models.base import Base
 from app.models.organization import Tenant
+from app.models.rbac import Role
 from app.models.security import AuthEvent
 from app.models.user import TenantMembership, User
 from app.services.auth import authenticate_user, issue_authenticated_session
@@ -32,7 +33,13 @@ async def seed_platform_tenant(db, *users_with_roles):
         user = User(email=email, full_name=name, password_hash=hash_password(password))
         db.add(user)
         await db.flush()
+        # Bind the seeded global Role row when the name matches one: platform
+        # privilege is identity-based, and a membership carrying only the
+        # name string is exactly what the escalation fix now rejects.
+        global_role = await db.scalar(select(Role).where(
+            Role.tenant_id.is_(None), Role.name == role, Role.is_global.is_(True)))
         membership = TenantMembership(tenant_id=tenant.id, user_id=user.id, role=role,
+                                      role_id=global_role.id if global_role else None,
                                       branch_ids=[])
         db.add(membership)
         memberships.append((user, membership))

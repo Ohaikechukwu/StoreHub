@@ -113,10 +113,12 @@ async def _resolve_role(
     if not role:
         raise HTTPException(404, "role not found")
     if (
-        role.is_global
-        and role.name.startswith("platform_")
-        and actor.role != "platform_super_admin"
+        role.name.startswith("platform_")
+        and not actor.is_platform_super_admin
     ):
+        # Any platform-named role (global or a tenant-local look-alike) is
+        # off-limits to non-platform grantors; granting the true global one
+        # requires platform privilege.
         raise HTTPException(403, "platform roles cannot be assigned to company staff")
     if role.name == "owner" and actor.role not in {"owner", "platform_admin", "platform_super_admin"}:
         raise HTTPException(403, "only an owner can grant owner access")
@@ -445,7 +447,7 @@ async def list_access_roles(
             "is_global": role.is_global,
         }
         for role in roles
-        if actor.role == "platform_super_admin" or not role.name.startswith("platform_")
+        if actor.is_platform_super_admin or not role.name.startswith("platform_")
     ]
 
 

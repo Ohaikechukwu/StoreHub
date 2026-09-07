@@ -11,6 +11,8 @@ from app.core.authorization import authorize, create_default_roles
 from app.core.config import settings
 from app.core.security import (
     CurrentActor,
+    PLATFORM_ROLE_PREFIX,
+    actor_is_platform_super_admin,
     assert_branch_access,
     assert_user_administration_access,
     current_actor,
@@ -335,7 +337,7 @@ async def login(data: LoginRequest, response: Response, db: AsyncSession = Depen
     # on-site API. The local node runs with EDGE_MODE, while the cloud returns
     # an indistinguishable not-found response to ordinary tenant logins.
     if (not settings.edge_mode and tenant and tenant.operating_mode == "offline"
-            and membership.role != "platform_super_admin"):
+            and not await actor_is_platform_super_admin(db, membership)):
         raise HTTPException(404, "not found")
     tokens = await issue_authenticated_session(db, membership, user.id)
     await db.commit()
@@ -944,15 +946,27 @@ async def update_membership(
             )
     if (
         role
-        and role.is_global
         and role.name.startswith("platform_")
-        and actor.role != "platform_super_admin"
+        and not (
+            role.is_global
+            and role.tenant_id is None
+            and role.name == "platform_super_admin"
+            and actor.is_platform_super_admin
+        )
     ):
-        raise HTTPException(403, "only platform administrators can assign global roles")
+        # Platform-named roles are reserved. Granting the true global platform
+        # role requires platform privilege on the *grantor's* side; a
+        # tenant-local role wearing a platform name (is_global=False) can no
+        # longer slip through the old is_global-only check.
+        raise HTTPException(403, "only platform administrators can assign platform roles")
     if (data.role == "owner" or role and role.name == "owner") and actor.role != "owner":
         raise HTTPException(403, "only an owner can grant owner access")
     if "licensed_modules" in data.attributes:
         raise HTTPException(403, "module access is managed by a platform super administrator")
+    if not role and data.role.startswith(PLATFORM_ROLE_PREFIX):
+        # No Role row matched the requested name. Storing the raw string would
+        # let a name alone occupy a role that name-based checks once trusted.
+        raise HTTPException(403, "unknown role")
     membership.role = role.name if role else data.role
     membership.role_id = role.id if role else None
     membership.branch_ids = data.branch_ids
@@ -1028,7 +1042,7 @@ async def create_role(
             db,
             actor.tenant_id,
             data.model_dump(),
-            allow_global=actor.role == "platform_super_admin",
+            allow_global=actor.is_platform_super_admin,
         )
     except PermissionError as error:
         raise HTTPException(403, str(error)) from error
@@ -1054,7 +1068,7 @@ async def create_permission(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    if actor.role != "platform_super_admin":
+    if not actor.is_platform_super_admin:
         raise HTTPException(403, "only platform administrators can create global permissions")
     try:
         permission = await create_permission_service(db, data.model_dump())
@@ -1079,7 +1093,7 @@ async def replace_role_permissions(
     role = await db.get(Role, role_id)
     if not role or (role.tenant_id not in {None, actor.tenant_id}):
         raise HTTPException(404, "role not found")
-    if role.is_global and actor.role != "platform_super_admin":
+    if role.is_global and not actor.is_platform_super_admin:
         raise HTTPException(403, "only platform administrators can modify global roles")
     try:
         await replace_role_permissions_service(db, role, [item.model_dump() for item in data])

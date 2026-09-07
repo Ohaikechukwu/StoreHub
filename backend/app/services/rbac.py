@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import PLATFORM_ROLE_PREFIX
 from app.core.authorization import (
     authorize,
     condition_matches,
@@ -52,6 +53,12 @@ def validate_role_name(name: str) -> str:
     normalized = name.strip().lower()
     if not re.fullmatch(r"[a-z][a-z0-9_-]{1,79}", normalized):
         raise ValueError("role name must use lowercase letters, numbers, underscores, or hyphens")
+    # Reserve the platform namespace: platform privilege is decided by the
+    # seeded global Role rows, and a tenant-local role wearing a platform
+    # name invites name-vs-identity confusion (and once allowed a tenant
+    # owner to mint a fake platform_super_admin).
+    if normalized.startswith(PLATFORM_ROLE_PREFIX):
+        raise ValueError("role names starting with 'platform_' are reserved")
     return normalized
 
 

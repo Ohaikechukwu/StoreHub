@@ -346,12 +346,16 @@ async def _evaluate(db: AsyncSession, actor: CurrentActor, permission_code: str,
             ("pos.", "store"), ("billing.", "store"),
         ) if permission_code.startswith(prefix)), None)
     if module:
+        # Platform licensing bypass is identity-based (is_platform_super_admin
+        # is resolved from the membership's global role_id in current_actor),
+        # not name-based — a tenant-local role named platform_super_admin has
+        # zero grants and must not also bypass module licensing.
         await require_module_access(
             db,
             actor.tenant_id,
             module,
             membership,
-            actor.role == "platform_super_admin" or (membership.role == "patient" and module == "hospital"),
+            actor.is_platform_super_admin or (membership.role == "patient" and module == "hospital"),
         )
     role_id = membership.role_id
     if not role_id:

@@ -14,6 +14,7 @@ from app.core.config import settings
 from app.core.request_context import set_audit_actor
 from app.db.session import get_db
 from app.models.organization import Employee, Tenant
+from app.models.rbac import Role
 from app.models.security import AuthSession
 from app.models.user import TenantMembership, User
 
@@ -29,6 +30,33 @@ class CurrentActor:
     branch_ids: set[uuid.UUID]
     attributes: dict
     membership_attributes: dict
+    # True only when the membership's role identity is the seeded global
+    # platform Role row — never derivable from the role name string, which a
+    # tenant owner can mint for a tenant-local role.
+    is_platform_super_admin: bool = False
+
+
+PLATFORM_ROLE_PREFIX = "platform_"
+
+
+async def is_global_platform_role(db: AsyncSession, role_id: uuid.UUID | None,
+                                  role_name: str | None) -> bool:
+    """Whether a membership's role identity is the true global platform role.
+
+    Platform privilege is decided by role *identity* (the seeded global Role
+    row with ``is_global`` set), never by the role *name string*: a tenant
+    owner could otherwise create a tenant-local role named
+    ``platform_super_admin``, self-assign it, and pass name-based checks.
+    """
+    if not role_id:
+        return False
+    role = await db.get(Role, role_id)
+    return bool(role and role.is_global and role.tenant_id is None
+                and role.name == "platform_super_admin")
+
+
+async def actor_is_platform_super_admin(db: AsyncSession, membership: TenantMembership) -> bool:
+    return await is_global_platform_role(db, membership.role_id, membership.role)
 
 
 def is_tenant_platform_administrator(actor: CurrentActor) -> bool:
@@ -36,8 +64,13 @@ def is_tenant_platform_administrator(actor: CurrentActor) -> bool:
 
     ``platform_admin`` is deliberately scoped by its TenantMembership.  Only
     ``platform_super_admin`` may materialise a session in another tenant.
+
+    Name-based and intentionally limited to the ordinary ``platform_admin``
+    tenant role; platform-super-admin privilege itself must use the
+    identity-based ``actor.is_platform_super_admin``.  (Currently unused;
+    retained for the documented distinction.)
     """
-    return actor.role in {"platform_admin", "platform_super_admin"}
+    return actor.role == "platform_admin"
 
 
 def hash_password(password: str) -> str:
@@ -103,15 +136,16 @@ async def current_actor(
         TenantMembership.user_id == user_id, TenantMembership.tenant_id == tenant_id,
         TenantMembership.active.is_(True)))
     tenant = await db.get(Tenant, tenant_id)
+    platform_privilege = await actor_is_platform_super_admin(db, membership)
     if (not user or not user.active or not tenant or not membership
-            or (not tenant.active and membership.role != "platform_super_admin")):
+            or (not tenant.active and not platform_privilege)):
         raise HTTPException(status_code=401, detail="inactive user or membership")
     # An offline-only company is served from its enrolled store-local API.
     # The cloud continues to receive edge replication and permits platform
     # super-admin support, but ordinary tenant sessions must not accidentally
     # bypass the selected local deployment by using the cloud URL directly.
     if (not settings.edge_mode and tenant.operating_mode == "offline"
-            and membership.role != "platform_super_admin"):
+            and not platform_privilege):
         raise HTTPException(status_code=404, detail="workspace is hosted on its local store node")
     if user.password_must_change and request.url.path != "/api/v1/auth/password":
         raise HTTPException(status_code=403, detail="password change required")
@@ -125,7 +159,9 @@ async def current_actor(
     membership_branch_ids = {uuid.UUID(str(item)) for item in (membership.branch_ids or [])}
     return CurrentActor(user_id=user_id, tenant_id=tenant_id, role=membership.role,
                         branch_ids={primary_branch_id} if primary_branch_id else membership_branch_ids,
-                        attributes=user.attributes or {}, membership_attributes=membership.attributes or {})
+                        attributes=user.attributes or {},
+                        membership_attributes=membership.attributes or {},
+                        is_platform_super_admin=platform_privilege)
 
 
 def require_roles(*roles: str) -> Callable:
@@ -139,7 +175,10 @@ def require_roles(*roles: str) -> Callable:
 async def require_platform_super_admin(
     actor: CurrentActor = Depends(current_actor),
 ) -> CurrentActor:
-    if actor.role != "platform_super_admin":
+    # Identity-based: resolved in current_actor from the membership's role_id
+    # against the global Role row. A tenant-local role that merely *shares the
+    # name* does not pass, and neither does an arbitrary role string.
+    if not actor.is_platform_super_admin:
         # Platform-control-plane routes are intentionally undiscoverable to
         # ordinary tenant users. Authorisation is still enforced here; the
         # outward response simply does not disclose the resource.
