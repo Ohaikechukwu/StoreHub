@@ -14,6 +14,7 @@ from app.services.accounting import account
 from app.services.audit import audit
 from app.services.catalog import supplied_or_generated_sku
 from app.services.common import money
+from app.services import product_category
 from app.services.inventory import adjust_stock
 
 
@@ -266,6 +267,11 @@ async def add_supplier_invoice_item(db: AsyncSession, tenant_id: uuid.UUID, orde
         if barcode and await db.scalar(select(Product.id).where(
             Product.tenant_id == tenant_id, Product.barcode == barcode)):
             raise ValueError("barcode already belongs to another item; select that product instead")
+        # Inline invoice creation joins the tenant's category register like
+        # every other product path, so the dropdown vocabulary stays the one
+        # source of truth (an invoice line must never mint a divergent name).
+        category = await product_category.get_or_create_category(
+            db, tenant_id, (payload.get("category") or "general").strip() or "general")
         product_kwargs = {
             "tenant_id": tenant_id,
             "sku": stock_code,
@@ -276,7 +282,7 @@ async def add_supplier_invoice_item(db: AsyncSession, tenant_id: uuid.UUID, orde
             "strength": (payload.get("strength") or "").strip() or None,
             "dosage_form": (payload.get("dosage_form") or "").strip() or None,
             "pack_description": (payload.get("pack_description") or "").strip() or None,
-            "category": (payload.get("category") or "general").strip() or "general",
+            "category": category.name,
             "unit": (payload.get("unit") or "unit").strip() or "unit",
             "purchase_unit": (payload.get("purchase_unit") or "").strip() or None,
             "purchase_unit_quantity": payload.get("purchase_unit_quantity"),

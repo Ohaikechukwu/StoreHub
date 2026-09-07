@@ -155,3 +155,13 @@ class ProductServiceAreaBulkUpdate(BaseModel):
         if value not in {"store", "pharmacy", "hospital", "laboratory"}:
             raise ValueError("service_area must be store, pharmacy, hospital, or laboratory")
         return value
+
+
+class ProductCategoryCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=240)
+
+
+class ProductCategoryUpdate(BaseModel):
+    description: str | None = Field(default=None, max_length=240)
+    active: bool | None = None

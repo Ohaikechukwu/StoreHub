@@ -11,11 +11,13 @@ from app.core.licensing import (LICENSED_MODULES, get_licensed_modules,
                                 normalize_enabled_modules)
 from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
-from app.models.catalog import Product, ProductPriceHistory
+from app.models.catalog import Product, ProductCategory, ProductPriceHistory
 from app.models.organization import Branch, Employee, Tenant, TenantSettings
 from app.models.licensing import LicensePlan
 from app.schemas.catalog import (
     BranchCreate,
+    ProductCategoryCreate,
+    ProductCategoryUpdate,
     ProductCreate,
     ProductImport,
     ProductServiceAreaBulkUpdate,
@@ -25,6 +27,7 @@ from app.schemas.catalog import (
 )
 from app.services.audit import audit
 from app.services.catalog import product_search_filter, supplied_or_generated_sku
+from app.services import product_category as category_register
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
 
@@ -261,6 +264,10 @@ async def create_product(data: ProductCreate, db: AsyncSession = Depends(get_db)
         raise HTTPException(409, "barcode already belongs to another product")
     values = data.model_dump()
     values["sku"] = supplied_or_generated_sku(values.pop("stock_code"), values["name"])
+    # The category is resolved against (or added to) the tenant's register so
+    # the dropdown vocabulary grows in one controlled place.
+    values["category"] = (await category_register.get_or_create_category(
+        db, data.tenant_id, values["category"])).name
     product = Product(**values)
     db.add(product)
     await db.flush()
@@ -365,6 +372,55 @@ async def auto_classify_service_area(assume_all_drugs: bool = Query(default=Fals
             "rule": "explicit_all_drugs" if assume_all_drugs else "category"}
 
 
+@router.get("/product-categories")
+async def list_product_categories(include_inactive: bool = False,
+                                  actor: CurrentActor = Depends(current_actor),
+                                  db: AsyncSession = Depends(get_db)):
+    """Controlled vocabulary for the product-category dropdown."""
+    await authorize(db, actor, "catalog.category.read")
+    records = await category_register.list_categories(db, actor.tenant_id, include_inactive)
+    return [{"id": str(record.id), "name": record.name, "description": record.description,
+             "active": record.active} for record in records]
+
+
+@router.post("/product-categories")
+async def create_product_category(data: ProductCategoryCreate,
+                                  actor: CurrentActor = Depends(current_actor),
+                                  db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "catalog.category.manage")
+    try:
+        record = await category_register.create_category(db, actor.tenant_id, {
+            "name": data.name, "description": data.description})
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    await audit(db, actor.tenant_id, "product_category.created", "product_category", str(record.id),
+                {"name": record.name}, str(actor.user_id))
+    await db.commit()
+    return {"id": str(record.id), "name": record.name, "description": record.description,
+            "active": record.active}
+
+
+@router.put("/product-categories/{category_id}")
+async def update_product_category(category_id: uuid.UUID, data: ProductCategoryUpdate,
+                                  actor: CurrentActor = Depends(current_actor),
+                                  db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "catalog.category.manage")
+    record = await db.scalar(select(ProductCategory).where(
+        ProductCategory.id == category_id, ProductCategory.tenant_id == actor.tenant_id))
+    if not record:
+        raise HTTPException(404, "category not found")
+    values = data.model_dump(exclude_unset=True)
+    if "active" in values:
+        record.active = values["active"]
+    if "description" in values:
+        record.description = values["description"]
+    await audit(db, actor.tenant_id, "product_category.updated", "product_category", str(record.id),
+                values, str(actor.user_id))
+    await db.commit()
+    return {"id": str(record.id), "name": record.name, "description": record.description,
+            "active": record.active}
+
+
 @router.post("/products/import")
 async def import_products(data: ProductImport, db: AsyncSession = Depends(get_db),
                           actor: CurrentActor = Depends(require_permission("catalog.product.create"))):
@@ -410,6 +466,12 @@ async def import_products(data: ProductImport, db: AsyncSession = Depends(get_db
             not item["barcode"] or item["barcode"] not in existing_barcodes)]
         skipped += len(batch) - len(new_rows)
         if new_rows:
+            category_names = {item["category"] for item in new_rows if item.get("category")}
+            categories = {name: (await category_register.get_or_create_category(
+                db, data.tenant_id, name)).name for name in category_names}
+            for item in new_rows:
+                if item.get("category"):
+                    item["category"] = categories[item["category"]]
             products = [Product(tenant_id=data.tenant_id, pos_enabled=False, **values) for values in new_rows]
             db.add_all(products)
             await db.flush()
@@ -443,6 +505,13 @@ async def update_product(product_id: uuid.UUID, data: ProductUpdate,
     if values.get("barcode") and await db.scalar(select(Product.id).where(
         Product.tenant_id == actor.tenant_id, Product.barcode == values["barcode"], Product.id != product_id)):
         raise HTTPException(409, "barcode already belongs to another product")
+    if "category" in values:
+        # Updates are the controlled path: the form submits dropdown values,
+        # so an unknown category is rejected rather than silently growing the
+        # vocabulary. (Bulk imports remain the self-service growth path.)
+        if not await category_register.category_exists(db, actor.tenant_id, values["category"]):
+            raise HTTPException(422, "unknown product category: choose one from the register")
+        values["category"] = category_register.normalize_name(values["category"])
     if "stock_code" in values:
         values["sku"] = supplied_or_generated_sku(values.pop("stock_code"), values.get("name", product.name))
     old_selling_price, old_cost_price = product.selling_price, product.cost_price

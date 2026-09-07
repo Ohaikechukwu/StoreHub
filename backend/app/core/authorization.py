@@ -23,6 +23,8 @@ PERMISSIONS: dict[str, str] = {
     "catalog.product.create": "Create products",
     "catalog.product.read": "Read products",
     "catalog.product.update": "Update products",
+    "catalog.category.read": "Read the product category register",
+    "catalog.category.manage": "Manage the product category register",
     "catalog.settings.update": "Update tenant settings",
     "inventory.receive": "Receive inventory",
     "inventory.adjust": "Adjust inventory",

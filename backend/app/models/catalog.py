@@ -54,3 +54,20 @@ class ProductPriceHistory(UUIDAuditMixin, Base):
     reason: Mapped[str | None] = mapped_column(String(240), nullable=True)
     source_type: Mapped[str] = mapped_column(String(40), default="catalogue")
     changed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+
+
+class ProductCategory(UUIDAuditMixin, Base):
+    """Tenant-owned product category register.
+
+    Product.category stores the (case-preserved) category name; this table is
+    the controlled vocabulary tenants manage themselves. Keeping the name as
+    the join value preserves existing data and cross-node CSV compatibility.
+    """
+
+    __tablename__ = "product_categories"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    description: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    __table_args__ = (UniqueConstraint("tenant_id", "name"),
+                      Index("ix_product_categories_tenant_active", "tenant_id", "active"))
