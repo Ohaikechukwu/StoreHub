@@ -5,12 +5,13 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.audit import AuditEvent
 from app.models.security import AuthEvent, ClinicalAccessEvent
+from app.models.sync import SyncOutbox
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -20,6 +21,14 @@ async def prune_events() -> dict[str, int]:
     cutoff = datetime.now(timezone.utc) - timedelta(days=settings.audit_retention_days)
     async with SessionLocal() as db:
         counts = {}
+        # ``sync_outbox.event_id`` deliberately protects audit events from
+        # accidental deletion. Once the audit retention period has elapsed,
+        # remove the dependent delivery record in the same transaction before
+        # pruning its event. Clients must perform a fresh bootstrap if their
+        # cursor predates the retention window.
+        expired_audit_ids = select(AuditEvent.id).where(AuditEvent.created_at < cutoff)
+        result = await db.execute(delete(SyncOutbox).where(SyncOutbox.event_id.in_(expired_audit_ids)))
+        counts[SyncOutbox.__tablename__] = result.rowcount or 0
         for model in (AuditEvent, AuthEvent, ClinicalAccessEvent):
             result = await db.execute(delete(model).where(model.created_at < cutoff))
             counts[model.__tablename__] = result.rowcount or 0

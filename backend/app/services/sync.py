@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -164,9 +164,13 @@ async def list_outbox(db: AsyncSession, tenant_id: uuid.UUID, cursor: str | None
     query = select(SyncOutbox).where(SyncOutbox.tenant_id == tenant_id)
     if decoded:
         created_at, event_id = decoded
-        query = query.where(or_(SyncOutbox.created_at > created_at,
-                                (event_id is not None) &
-                                (SyncOutbox.created_at == created_at) & (SyncOutbox.id > event_id)))
+        after_cursor = SyncOutbox.created_at > created_at
+        if event_id is not None:
+            after_cursor = or_(after_cursor, and_(
+                SyncOutbox.created_at == created_at,
+                SyncOutbox.id > event_id,
+            ))
+        query = query.where(after_cursor)
     events = (await db.scalars(query.order_by(SyncOutbox.created_at, SyncOutbox.id).limit(limit))).all()
     return list(events), encode_cursor(events[-1]) if events else cursor, len(events) == limit
 

@@ -145,11 +145,24 @@ from app.services.tenant_secret_crypto import decrypt_tenant_secret, encrypt_ten
 router = APIRouter(prefix="/hospital", tags=["hospital"])
 
 
+async def _record_patient_detail_read(db: AsyncSession, actor: CurrentActor,
+                                      patient_id: uuid.UUID, purpose: str,
+                                      fields: tuple[str, ...]) -> None:
+    patient = await db.scalar(select(Patient).where(
+        Patient.id == patient_id, Patient.tenant_id == actor.tenant_id,
+        Patient.active.is_(True),
+    ))
+    if not patient:
+        raise HTTPException(404, "patient not found")
+    await record_clinical_access(db, actor.tenant_id, patient.id, actor.user_id,
+                                 "record.partial_read", purpose, fields)
+
+
 def _may_read_locked_service(actor: CurrentActor, ordered_by: uuid.UUID | None) -> bool:
     """Treating clinician/admins may read an order they own; operational roles may not."""
     return actor.user_id == ordered_by or actor.role in {
-        "owner", "admin", "platform_admin", "hospital_administrator", "platform_super_admin",
-    }
+        "owner", "admin", "hospital_administrator",
+    } or actor.is_platform_administrator
 
 
 async def _authorization_branch_id(db: AsyncSession, authorization: ServiceAuthorization) -> uuid.UUID | None:
@@ -457,9 +470,12 @@ async def record_patient_vitals(data: VitalSignCreate, actor: CurrentActor = Dep
 
 
 @router.get("/clinical/vitals/{patient_id}")
-async def list_patient_vitals(patient_id: uuid.UUID, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_patient_vitals(patient_id: uuid.UUID, purpose: str = Query(min_length=2, max_length=240),
+                               actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.read")
+    await _record_patient_detail_read(db, actor, patient_id, purpose, ("vitals",))
     rows = (await db.scalars(select(VitalSign).where(VitalSign.tenant_id == actor.tenant_id, VitalSign.patient_id == patient_id).order_by(VitalSign.recorded_at.desc()).limit(100))).all()
+    await db.commit()
     return [{"id": str(row.id), "encounter_id": str(row.encounter_id) if row.encounter_id else None, "recorded_at": row.recorded_at.isoformat(), "temperature_c": str(row.temperature_c) if row.temperature_c is not None else None, "pulse_bpm": row.pulse_bpm, "respiratory_rate": row.respiratory_rate, "systolic_bp": row.systolic_bp, "diastolic_bp": row.diastolic_bp, "oxygen_saturation": str(row.oxygen_saturation) if row.oxygen_saturation is not None else None, "weight_kg": str(row.weight_kg) if row.weight_kg is not None else None, "notes": row.notes} for row in rows]
 
 
@@ -475,9 +491,12 @@ async def record_allergy(data: AllergyCreate, actor: CurrentActor = Depends(curr
 
 
 @router.get("/clinical/allergies/{patient_id}")
-async def list_allergies(patient_id: uuid.UUID, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_allergies(patient_id: uuid.UUID, purpose: str = Query(min_length=2, max_length=240),
+                         actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.read")
+    await _record_patient_detail_read(db, actor, patient_id, purpose, ("allergies",))
     rows = (await db.scalars(select(PatientAllergy).where(PatientAllergy.tenant_id == actor.tenant_id, PatientAllergy.patient_id == patient_id, PatientAllergy.active.is_(True)).order_by(PatientAllergy.created_at.desc()))).all()
+    await db.commit()
     return [{"id": str(row.id), "allergen": row.allergen, "reaction": row.reaction, "severity": row.severity} for row in rows]
 
 
@@ -511,9 +530,12 @@ async def create_patient_problem(data: PatientProblemCreate, actor: CurrentActor
 
 
 @router.get("/clinical/problems/{patient_id}")
-async def list_patient_problems(patient_id: uuid.UUID, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_patient_problems(patient_id: uuid.UUID, purpose: str = Query(min_length=2, max_length=240),
+                                actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.read")
+    await _record_patient_detail_read(db, actor, patient_id, purpose, ("problems",))
     rows = (await db.scalars(select(PatientProblem).where(PatientProblem.tenant_id == actor.tenant_id, PatientProblem.patient_id == patient_id).order_by(PatientProblem.created_at.desc()))).all()
+    await db.commit()
     return [{"id": str(row.id), "description": row.description, "status": row.status, "onset_date": row.onset_date.isoformat() if row.onset_date else None, "encounter_id": str(row.encounter_id) if row.encounter_id else None} for row in rows]
 
 
@@ -529,9 +551,12 @@ async def create_treatment_plan(data: TreatmentPlanCreate, actor: CurrentActor =
 
 
 @router.get("/clinical/treatment-plans/{patient_id}")
-async def list_treatment_plans(patient_id: uuid.UUID, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_treatment_plans(patient_id: uuid.UUID, purpose: str = Query(min_length=2, max_length=240),
+                               actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.read")
+    await _record_patient_detail_read(db, actor, patient_id, purpose, ("treatment_plans",))
     rows = (await db.scalars(select(TreatmentPlan).where(TreatmentPlan.tenant_id == actor.tenant_id, TreatmentPlan.patient_id == patient_id).order_by(TreatmentPlan.created_at.desc()))).all()
+    await db.commit()
     return [{"id": str(row.id), "goals": row.goals, "instructions": row.instructions, "follow_up_date": row.follow_up_date.isoformat() if row.follow_up_date else None, "status": row.status} for row in rows]
 
 
@@ -547,9 +572,16 @@ async def create_emergency_visit(data: EmergencyVisitCreate, actor: CurrentActor
 
 
 @router.get("/emergency/visits")
-async def list_emergency_visits(actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_emergency_visits(purpose: str = Query(min_length=2, max_length=240),
+                                actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.encounters.read")
     rows = (await db.execute(select(EmergencyVisit, Patient).join(Patient, Patient.id == EmergencyVisit.patient_id).where(EmergencyVisit.tenant_id == actor.tenant_id).order_by(EmergencyVisit.created_at.desc()))).all()
+    for _, patient in rows:
+        await record_clinical_access(
+            db, actor.tenant_id, patient.id, actor.user_id, "emergency_visit.read", purpose,
+            fields=("emergency_triage", "chief_complaint", "assessment", "disposition"),
+        )
+    await db.commit()
     return [{"id": str(visit.id), "patient_id": str(patient.id), "patient_name": patient.full_name, "triage_level": visit.triage_level, "chief_complaint": visit.chief_complaint, "assessment": visit.assessment, "status": visit.status, "disposition": visit.disposition} for visit, patient in rows]
 
 

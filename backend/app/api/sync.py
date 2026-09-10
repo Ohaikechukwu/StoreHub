@@ -92,12 +92,19 @@ async def push_commands(request: SyncPushRequest, db: AsyncSession = Depends(get
                                              status="duplicate" if existing.status == "accepted" else existing.status,
                                              result=existing.result, error=existing.last_error))
             continue
-        if "branch_id" in command.payload:
+        branch_values = []
+        if command.command_type == "inventory.transfer":
+            branch_values = [command.payload.get("source_branch_id"),
+                             command.payload.get("destination_branch_id")]
+        elif "branch_id" in command.payload:
+            branch_values = [command.payload["branch_id"]]
+        if branch_values:
             from app.core.security import assert_branch_access
             try:
-                assert_branch_access(actor, uuid.UUID(str(command.payload["branch_id"])))
+                for branch_value in branch_values:
+                    assert_branch_access(actor, uuid.UUID(str(branch_value)))
             except (ValueError, TypeError) as error:
-                raise HTTPException(422, "command branch_id is invalid") from error
+                raise HTTPException(422, "command branch scope is invalid") from error
         permission_map = {"inventory.receive": "inventory.receive", "inventory.adjust": "inventory.adjust",
                           "inventory.transfer": "inventory.adjust", "inventory.count": "inventory.adjust",
                           "purchasing.create": "purchasing.create", "purchasing.approve": "purchasing.approve",

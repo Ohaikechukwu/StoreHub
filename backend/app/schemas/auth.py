@@ -43,13 +43,8 @@ class LoginRequest(BaseModel):
     platform_console: bool = False
 
 
-class RefreshRequest(BaseModel):
-    refresh_token: str | None = None
-
-
 class TokenResponse(BaseModel):
     access_token: str
-    refresh_token: str | None = None
     token_type: str
     password_change_required: bool = False
     tenant_public_id: str | None = None
@@ -60,7 +55,7 @@ class SecurityTokenResponse(BaseModel):
     dev_token: str | None = None
 
 
-__all__ = ["CompanyCreate", "LoginRequest", "RefreshRequest", "SignupRequest", "TokenResponse",
+__all__ = ["CompanyCreate", "LoginRequest", "SignupRequest", "TokenResponse",
            "MembershipUpdate", "PasswordChange", "StaffInvite", "RoleCreate",
            "PermissionCreate", "RolePermissionUpdate"]
 __all__.extend(["EmailVerificationConfirm", "PasswordResetConfirm", "PasswordResetRequest",

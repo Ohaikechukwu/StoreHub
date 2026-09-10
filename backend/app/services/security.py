@@ -7,8 +7,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.security import SecurityToken
+from app.models.security import SecurityEmailDelivery
 from app.models.user import User
 from app.services.auth import hash_password, revoke_all_sessions
+from app.services.tenant_secret_crypto import encrypt_tenant_secret
 
 TOKEN_LIFETIMES = {
     "password_reset": timedelta(hours=1),
@@ -35,6 +37,21 @@ async def issue_security_token(db: AsyncSession, user: User, purpose: str) -> st
                          expires_at=now + TOKEN_LIFETIMES[purpose]))
     await db.flush()
     return token
+
+
+async def queue_security_email(db: AsyncSession, user: User, purpose: str, url: str) -> SecurityEmailDelivery:
+    """Queue one encrypted recovery email in the caller's transaction."""
+    if purpose not in {"password_reset", "email_verification"}:
+        raise ValueError("unsupported security email purpose")
+    delivery = SecurityEmailDelivery(
+        user_id=user.id,
+        purpose=purpose,
+        payload_ciphertext=encrypt_tenant_secret(url),
+        status="queued",
+    )
+    db.add(delivery)
+    await db.flush()
+    return delivery
 
 
 async def consume_security_token(db: AsyncSession, token: str, purpose: str) -> User | None:

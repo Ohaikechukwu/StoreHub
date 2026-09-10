@@ -221,7 +221,10 @@ async def add_expense(data: ExpenseCreate, actor: CurrentActor = Depends(current
     await authorize(db, actor, "expenses.manage", request=data.model_dump(mode="json"))
     if data.branch_id:
         assert_branch_access(actor, data.branch_id)
-    expense = await create_expense(db, actor.tenant_id, data.model_dump(), str(actor.user_id))
+    try:
+        expense = await create_expense(db, actor.tenant_id, data.model_dump(), str(actor.user_id))
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
     await db.commit()
     return {"id": str(expense.id), "amount": str(expense.amount), "status": expense.status}
 

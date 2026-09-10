@@ -1,22 +1,12 @@
-"""Initialise an empty database or upgrade an existing one.
-
-The original baseline migration creates ``Base.metadata``.  Because that
-metadata naturally evolves with the application, replaying the historical
-migration chain on a brand-new database would try to add columns that the
-baseline has already created.  A truly empty database is therefore created
-from the current metadata and stamped at the current Alembic head.  Databases
-which already have Alembic history keep using the normal migration path.
-"""
+"""Initialise an empty database or upgrade an existing one through Alembic."""
 
 from pathlib import Path
 
-from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
-from app import models as _models  # noqa: F401 - registers all model metadata
+from alembic import command
 from app.core.config import settings
-from app.models.base import Base
 
 
 def _sync_database_url() -> str:
@@ -31,37 +21,19 @@ def _alembic_config() -> Config:
 
 
 def initialise_database() -> None:
-    """Create a fresh schema or bring a versioned schema to Alembic head."""
+    """Create or upgrade a schema through the verified Alembic entry point."""
     engine = create_engine(_sync_database_url())
     try:
+        config = _alembic_config()
         with engine.connect() as connection:
             has_alembic_history = inspect(connection).has_table("alembic_version")
-
-        config = _alembic_config()
-        if has_alembic_history:
-            # Some early deployments created alembic_version.version_num as
-            # VARCHAR(32); current revision identifiers are intentionally more
-            # descriptive and exceed that limit.
-            if engine.dialect.name == "postgresql":
-                with engine.begin() as connection:
-                    connection.execute(text(
-                        "ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(255)"
-                    ))
-            command.upgrade(config, "head")
-            return
-
-        Base.metadata.create_all(bind=engine)
-        # Fresh databases are created from current metadata then stamped at
-        # Alembic head. Keep the PostgreSQL expression index that powers large
-        # product catalogue type-ahead in that path as well.
-        if engine.dialect.name == "postgresql":
+        if engine.dialect.name == "postgresql" and has_alembic_history:
             with engine.begin() as connection:
                 connection.execute(text("""
-                    CREATE INDEX IF NOT EXISTS ix_products_catalog_search ON products USING GIN (
-                        to_tsvector('simple', coalesce(name, '') || ' ' || coalesce(sku, '') || ' ' || coalesce(barcode, ''))
-                    )
+                    ALTER TABLE alembic_version
+                    ALTER COLUMN version_num TYPE VARCHAR(255)
                 """))
-        command.stamp(config, "head")
+        command.upgrade(config, "head")
     finally:
         engine.dispose()
 

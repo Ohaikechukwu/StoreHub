@@ -10,7 +10,8 @@ from app import models as _models  # noqa: F401 - registers every table for the 
 from app.models.accounting import Account, JournalEntry, JournalLine, Receivable
 from app.models.base import Base
 from app.models.catalog import Product
-from app.models.clinical import Encounter, Patient
+from app.models.clinical import DispenseLine, Encounter, Patient
+from app.models.inventory import ProductBatch, StockBalance
 from app.models.hospital import (Appointment, ClinicalInvoice, ConsultationFeePolicy, DiagnosticTest,
                                  ProviderSchedule, ServiceAuthorization)
 from app.models.organization import Branch, Employee, Tenant
@@ -171,6 +172,75 @@ async def test_pharmacy_dispense_posts_batch_cost_to_the_tenant_inventory_and_co
             (cogs.id, Decimal("12.50"), Decimal("0.00")),
             (inventory.id, Decimal("0.00"), Decimal("12.50")),
         }
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dispense_rejects_expired_stock_and_duplicate_quantities():
+    engine, sessions = await make_session()
+    async with sessions() as db:
+        tenant, user, branch, patient, encounter = await clinical_fixture(db)
+        expired = Product(tenant_id=tenant.id, sku="EXPIRED-MED", name="Expired medicine",
+                          selling_price=Decimal("20.00"), cost_price=Decimal("7.50"))
+        db.add(expired)
+        await db.flush()
+        await adjust_stock(db, tenant.id, {
+            "branch_id": str(branch.id), "product_id": str(expired.id), "quantity": "10",
+            "movement_type": "receive", "batch_number": "EXPIRED-1",
+            "expiry_date": "2020-01-01", "unit_cost": "6.25",
+        }, "test-device")
+        prescription = await create_prescription(db, tenant.id, user.id, {
+            "patient_id": str(patient.id), "encounter_id": str(encounter.id),
+            "lines": [{"product_id": str(expired.id), "quantity": "2", "dosage": "one",
+                       "frequency": "daily"}],
+        }, "test-device")
+        invoice = await create_pharmacy_invoice(db, tenant.id, {
+            "patient_id": str(patient.id), "prescription_id": str(prescription.id),
+            "description": "Expired medicine", "amount": "40.00",
+        }, "test-device")
+        await pay_pharmacy_invoice(db, tenant.id, invoice.id, Decimal("40.00"), "test-device")
+
+        with pytest.raises(ValueError, match="sellable stock"):
+            await dispense_prescription(db, tenant.id, user.id, {
+                "prescription_id": str(prescription.id), "branch_id": str(branch.id),
+                "lines": [{"product_id": str(expired.id), "quantity": "2"}],
+            }, "test-device")
+        with pytest.raises(ValueError, match="exceeds prescription"):
+            await dispense_prescription(db, tenant.id, user.id, {
+                "prescription_id": str(prescription.id), "branch_id": str(branch.id),
+                "lines": [
+                    {"product_id": str(expired.id), "quantity": "2"},
+                    {"product_id": str(expired.id), "quantity": "2"},
+                ],
+            }, "test-device")
+
+        balance = await db.scalar(select(StockBalance).where(StockBalance.product_id == expired.id))
+        batch = await db.scalar(select(ProductBatch).where(ProductBatch.product_id == expired.id))
+        dispense_lines = (await db.scalars(select(DispenseLine))).all()
+        assert balance.quantity == Decimal("10.000")
+        assert batch.quantity == Decimal("10.000")
+        assert dispense_lines == []
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_partial_pharmacy_payments_reconcile_the_receivable():
+    engine, sessions = await make_session()
+    async with sessions() as db:
+        tenant, _user, _branch, patient, _encounter = await clinical_fixture(db)
+        invoice = await create_pharmacy_invoice(db, tenant.id, {
+            "patient_id": str(patient.id), "description": "Pharmacy service", "amount": "100.00",
+        }, "test-device")
+        await pay_pharmacy_invoice(db, tenant.id, invoice.id, Decimal("40.00"), "test-device")
+        await pay_pharmacy_invoice(db, tenant.id, invoice.id, Decimal("60.00"), "test-device")
+        await db.commit()
+
+        ledger = await db.scalar(select(Receivable).where(
+            Receivable.tenant_id == tenant.id, Receivable.source_type == "pharmacy_invoice",
+            Receivable.source_id == invoice.id))
+        assert invoice.status == "paid"
+        assert ledger.received_amount == Decimal("100.00")
+        assert ledger.status == "paid"
     await engine.dispose()
 
 

@@ -1,6 +1,7 @@
 import uuid
 from datetime import date
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -8,13 +9,13 @@ from pydantic import BaseModel, Field
 class AccountCreate(BaseModel):
     code: str = Field(min_length=1, max_length=30)
     name: str = Field(min_length=2, max_length=160)
-    account_type: str = Field(min_length=2, max_length=30)
+    account_type: Literal["asset", "liability", "equity", "income", "revenue", "expense"]
 
 
 class JournalLineCreate(BaseModel):
     account_id: uuid.UUID
-    debit: Decimal = Field(default=0, ge=0)
-    credit: Decimal = Field(default=0, ge=0)
+    debit: Decimal = Field(default=0, ge=0, max_digits=14, decimal_places=2)
+    credit: Decimal = Field(default=0, ge=0, max_digits=14, decimal_places=2)
 
 
 class JournalCreate(BaseModel):
@@ -41,18 +42,22 @@ class FiscalPeriodClose(BaseModel):
 
 class JournalReversalCreate(BaseModel):
     reason: str = Field(min_length=2, max_length=240)
+    entry_date: date | None = None
 
 
 class LedgerDocumentCreate(BaseModel):
     reference: str = Field(min_length=2, max_length=80)
     description: str = Field(min_length=2, max_length=240)
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
     supplier_id: uuid.UUID | None = None
     customer_id: uuid.UUID | None = None
+    offset_account_id: uuid.UUID
+    entry_date: date
+    due_date: date | None = None
 
 
 class LedgerSettlementCreate(BaseModel):
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
     settled_on: date
     payment_account_id: uuid.UUID
     reference: str = Field(min_length=2, max_length=120)
@@ -61,21 +66,21 @@ class LedgerSettlementCreate(BaseModel):
 class BankStatementCreate(BaseModel):
     account_id: uuid.UUID
     statement_date: date
-    opening_balance: Decimal
-    closing_balance: Decimal
+    opening_balance: Decimal = Field(max_digits=14, decimal_places=2)
+    closing_balance: Decimal = Field(max_digits=14, decimal_places=2)
 
 
 class BankStatementLineCreate(BaseModel):
     transaction_date: date
     reference: str = Field(min_length=1, max_length=120)
     description: str = Field(min_length=1, max_length=240)
-    amount: Decimal
+    amount: Decimal = Field(max_digits=14, decimal_places=2)
 
 
 class BudgetLineCreate(BaseModel):
     account_id: uuid.UUID
     department: str | None = Field(default=None, max_length=120)
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
 
 
 class BudgetCreate(BaseModel):

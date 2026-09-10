@@ -1,9 +1,9 @@
-from decimal import Decimal
-from datetime import date
 import uuid
+from datetime import date
+from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, Field
-from typing import Literal
 
 
 class SupplierCreate(BaseModel):
@@ -77,8 +77,8 @@ class SupplierInvoiceItem(BaseModel):
     quantity: Decimal = Field(gt=0)
     unit_cost: Decimal = Field(ge=0)
     selling_price: Decimal = Field(ge=0)
-    pricing_method: Literal["multiplier", "markup_rate"] = "multiplier"
-    markup_value: Decimal = Field(ge=0)
+    pricing_method: Literal["manual", "multiplier", "markup_rate"] = "multiplier"
+    markup_value: Decimal | None = Field(default=None, ge=0)
     category: str = Field(default="general", max_length=80)
     unit: str = Field(default="unit", max_length=20)
     purchase_unit: str | None = Field(default=None, max_length=20)

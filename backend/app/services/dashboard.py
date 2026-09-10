@@ -377,9 +377,9 @@ async def staff_dashboard(db: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.
     elif role in {"accountant", "hospital_billing_officer"}:
         kind = "finance"
         payables = await db.scalar(select(func.coalesce(func.sum(Payable.amount - Payable.paid_amount), 0)).where(
-            Payable.tenant_id == tenant_id, Payable.status == "open"))
+            Payable.tenant_id == tenant_id, Payable.status.in_(("open", "partially_paid"))))
         receivables = await db.scalar(select(func.coalesce(func.sum(Receivable.amount - Receivable.received_amount), 0)).where(
-            Receivable.tenant_id == tenant_id, Receivable.status == "open"))
+            Receivable.tenant_id == tenant_id, Receivable.status.in_(("open", "partially_paid"))))
         journals = await db.scalar(select(func.count(JournalEntry.id)).where(
             JournalEntry.tenant_id == tenant_id, JournalEntry.approval_status == "pending"))
         metrics = [{"label": "Open payables", "value": str(payables or 0), "note": "Supplier exposure"},

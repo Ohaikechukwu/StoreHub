@@ -101,7 +101,7 @@ from app.models.sales import (
                                    SaleReturn,
                                    SaleReturnLine,
 )
-from app.models.security import AuthEvent, AuthSession, ClinicalAccessEvent, SecurityToken
+from app.models.security import AuthEvent, AuthSession, ClinicalAccessEvent, SecurityEmailDelivery, SecurityToken
 from app.models.store import (Customer, CustomerFollowUp, CustomerLoyaltyAccount,
                               CustomerNote, Expense, LoyaltyProgram,
                               LoyaltyTransaction, TaxRate)
@@ -118,7 +118,7 @@ __all__ = ["Account", "AuditEvent", "Branch", "CashPoint", "CashSession", "Emplo
            "MembershipPermission", "Permission", "Role", "RolePermission", "SyncCommand", "Tenant", "TenantMembership",
            "Supplier", "TenantSettings", "User", "Patient", "Encounter", "Prescription",
            "PrescriptionLine", "Dispense", "DispenseLine"]
-__all__.extend(["SecurityToken", "AuthSession", "AuthEvent", "ClinicalAccessEvent", "SyncConflict", "SyncDevice", "SyncOutbox",
+__all__.extend(["SecurityToken", "AuthSession", "AuthEvent", "ClinicalAccessEvent", "SecurityEmailDelivery", "SyncConflict", "SyncDevice", "SyncOutbox",
                 "Customer", "CustomerNote", "CustomerFollowUp", "LoyaltyProgram", "CustomerLoyaltyAccount", "LoyaltyTransaction", "Expense", "TaxRate", "FiscalPeriod", "Payable", "Receivable", "LedgerSettlement", "Budget", "BudgetLine",
                 "ControlledDrugLog", "InsuranceClaim"])
 __all__.append("PharmacyInvoice")
@@ -129,3 +129,6 @@ __all__.extend(["NigerianPayrollPolicy", "EmployeeCompensation", "EmployeeLoan",
 __all__.extend(["StoreNode", "StoreNodeBackup", "EdgeReplicationInbox",
                 "EdgeReplicationOutbox", "EdgeReplicationCheckpoint",
                 "LocalReplicationOutbox", "LocalReplicationState", "StoreNodeRelease"])
+
+# Register shared fiscal-date controls after model/table registration.
+from app.models import accounting_controls as _accounting_controls  # noqa: E402,F401

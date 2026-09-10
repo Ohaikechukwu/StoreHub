@@ -1,18 +1,21 @@
 """Replaying a rotated refresh token must kill the whole session family."""
 import uuid
+import hashlib
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import models as _models  # noqa: F401 - registers all tables
-from app.api.auth import revoke_session_chain
+from app.api.auth import refresh, revoke_session_chain
 from app.models.base import Base
 from app.models.security import AuthSession, AuthEvent
 from app.models.organization import Tenant
-from app.models.user import User
+from app.models.user import TenantMembership, User
+from app.services.auth import issue_authenticated_session
 
 
 async def make_session():
@@ -86,4 +89,41 @@ async def test_chain_revocation_stops_at_unrelated_sessions():
             AuthSession.revoked_at.is_(None),
         ))).all())
         assert live == ["other-device"]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_refresh_cookie_is_opaque_hashed_and_replay_revokes_the_rotated_session():
+    engine, sessions = await make_session()
+    async with sessions() as db:
+        tenant = Tenant(name="Opaque", slug=f"opaque-{uuid.uuid4().hex[:8]}")
+        user = User(email=f"opaque-{uuid.uuid4().hex[:8]}@example.test", password_hash="x", full_name="U")
+        db.add_all([tenant, user])
+        await db.flush()
+        membership = TenantMembership(tenant_id=tenant.id, user_id=user.id, role="owner", branch_ids=[])
+        db.add(membership)
+        await db.flush()
+
+        tokens = await issue_authenticated_session(db, membership, user.id)
+        raw_refresh = tokens["refresh_token"]
+        assert raw_refresh.count(".") != 2  # not a signed JWT or readable claim container
+        original = await db.scalar(select(AuthSession).where(
+            AuthSession.refresh_token_hash == hashlib.sha256(raw_refresh.encode()).hexdigest(),
+        ))
+        assert original is not None
+        assert original.refresh_token_hash != raw_refresh
+
+        request = SimpleNamespace(cookies={"superstore_refresh": raw_refresh}, client=None)
+        rotated = await refresh(request, Response(), db=db)
+        assert rotated["access_token"]
+        successor = await db.scalar(select(AuthSession).where(
+            AuthSession.session_id == original.replaced_by,
+        ))
+        assert original.revoked_at is not None
+        assert successor is not None and successor.revoked_at is None
+
+        with pytest.raises(HTTPException) as replay:
+            await refresh(request, Response(), db=db)
+        assert replay.value.status_code == 401
+        assert successor.revoked_at is not None
     await engine.dispose()

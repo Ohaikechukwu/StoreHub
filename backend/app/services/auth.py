@@ -2,18 +2,14 @@
 
 import uuid
 import secrets
+import hashlib
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import (
-    actor_is_platform_super_admin,
-    hash_password,
-    issue_token_pair,
-    verify_password,
-)
+from app.core.security import hash_password, issue_token_pair, verify_password
 from app.models.organization import Tenant
 from app.models.rbac import Role
 from app.models.security import AuthSession
@@ -33,17 +29,16 @@ async def authenticate_user(db: AsyncSession, tenant_public_id: uuid.UUID, email
         TenantMembership.tenant_id == tenant.id if tenant else None,
         TenantMembership.user_id == user.id if user else None,
         TenantMembership.active.is_(True))) if tenant and user else None
-    platform_membership = None
-    if user:
-        # Identity-based: the membership must carry the seeded *global*
-        # platform Role (by role_id), not merely a role whose name says
-        # platform_super_admin — a tenant-local role can share the name.
-        candidate = await db.scalar(select(TenantMembership).where(
-            TenantMembership.user_id == user.id,
-            TenantMembership.role == "platform_super_admin",
-            TenantMembership.active.is_(True)))
-        if candidate and await actor_is_platform_super_admin(db, candidate):
-            platform_membership = candidate
+    platform_membership = await db.scalar(select(TenantMembership).join(
+        Role, Role.id == TenantMembership.role_id,
+    ).where(
+        TenantMembership.user_id == user.id if user else None,
+        TenantMembership.active.is_(True),
+        Role.tenant_id.is_(None),
+        Role.is_global.is_(True),
+        Role.is_system.is_(True),
+        Role.name == "platform_super_admin",
+    ).order_by(TenantMembership.created_at)) if user else None
     now = datetime.now(timezone.utc)
     if user and user.locked_until and user.locked_until.replace(tzinfo=timezone.utc) > now:
         await _record_auth_event(db, user, tenant, "login_locked", False, ip_address, "account locked")
@@ -95,12 +90,10 @@ async def authenticate_user(db: AsyncSession, tenant_public_id: uuid.UUID, email
         # sessions rather than relying on a special unaudited bypass.
         existing = await db.scalar(select(TenantMembership).where(
             TenantMembership.tenant_id == tenant.id, TenantMembership.user_id == user.id))
-        global_role = await db.scalar(select(Role).where(
-            Role.tenant_id.is_(None), Role.name == "platform_super_admin", Role.is_global.is_(True)))
         if existing:
             existing.active = True
             existing.role = "platform_super_admin"
-            existing.role_id = global_role.id if global_role else platform_membership.role_id
+            existing.role_id = platform_membership.role_id
             existing.branch_ids = []
             existing.attributes = {**(existing.attributes or {}), "platform_access": True}
             membership = existing
@@ -109,7 +102,7 @@ async def authenticate_user(db: AsyncSession, tenant_public_id: uuid.UUID, email
                 tenant_id=tenant.id,
                 user_id=user.id,
                 role="platform_super_admin",
-                role_id=global_role.id if global_role else platform_membership.role_id,
+                role_id=platform_membership.role_id,
                 branch_ids=[],
                 attributes={"platform_access": True},
             )
@@ -163,23 +156,32 @@ async def revoke_all_sessions(db: AsyncSession, user_id: uuid.UUID) -> int:
 async def issue_authenticated_session(db: AsyncSession, membership: TenantMembership,
                                       user_id: uuid.UUID, device_id: str | None = None):
     session_id = secrets.token_urlsafe(32)
+    refresh_token = secrets.token_urlsafe(48)
     expires_at = datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_days)
     db.add(AuthSession(user_id=user_id, tenant_id=membership.tenant_id, session_id=session_id,
+                       refresh_token_hash=hashlib.sha256(refresh_token.encode()).hexdigest(),
                        device_id=device_id, expires_at=expires_at))
     await db.flush()
-    return issue_token_pair(membership, user_id, session_id)
+    return issue_token_pair(membership, user_id, session_id, refresh_token)
 
 
 async def rotate_authenticated_session(db: AsyncSession, membership: TenantMembership,
                                        user_id: uuid.UUID, old_session: AuthSession):
     old_session.revoked_at = datetime.now(timezone.utc)
-    tokens = await issue_authenticated_session(db, membership, user_id, old_session.device_id)
-    claims_session = await db.scalar(select(AuthSession).where(
-        AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None),
-        AuthSession.expires_at > datetime.now(timezone.utc)).order_by(AuthSession.created_at.desc()))
-    if claims_session:
-        old_session.replaced_by = claims_session.session_id
-    return tokens
+    session_id = secrets.token_urlsafe(32)
+    refresh_token = secrets.token_urlsafe(48)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_days)
+    db.add(AuthSession(
+        user_id=user_id,
+        tenant_id=membership.tenant_id,
+        session_id=session_id,
+        refresh_token_hash=hashlib.sha256(refresh_token.encode()).hexdigest(),
+        device_id=old_session.device_id,
+        expires_at=expires_at,
+    ))
+    old_session.replaced_by = session_id
+    await db.flush()
+    return issue_token_pair(membership, user_id, session_id, refresh_token)
 
 
 async def list_sessions(db: AsyncSession, user_id: uuid.UUID, tenant_id: uuid.UUID):

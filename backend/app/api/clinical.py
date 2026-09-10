@@ -11,7 +11,10 @@ from app.models.catalog import Product
 from app.models.clinical import (
     Encounter,
     InsuranceClaim,
-    Patient, PatientContact, PatientDocument, PatientInsurance,
+    Patient,
+    PatientContact,
+    PatientDocument,
+    PatientInsurance,
     PharmacyInvoice,
     Prescription,
     PrescriptionLine,
@@ -25,14 +28,15 @@ from app.schemas.clinical import (
     InsuranceClaimStatusUpdate,
     InsuranceEligibilityUpdate,
     InvoicePayment,
-    PatientCreate,
     PatientContactCreate,
-    PatientInsuranceCreate,
+    PatientCreate,
     PatientDocumentCreate,
+    PatientInsuranceCreate,
     PharmacyInvoiceCreate,
     PrescriptionCreate,
     PrescriptionStatusUpdate,
 )
+from app.services.audit import audit
 from app.services.clinical import (
     create_encounter,
     create_insurance_claim,
@@ -74,57 +78,97 @@ def _require_general_clinical_record_access(actor: CurrentActor) -> None:
         )
 
 
+async def _active_patient_for_actor(db: AsyncSession, actor: CurrentActor,
+                                    patient_id: uuid.UUID) -> Patient:
+    patient = await db.scalar(select(Patient).where(
+        Patient.id == patient_id,
+        Patient.tenant_id == actor.tenant_id,
+        Patient.active.is_(True),
+    ))
+    if not patient:
+        raise HTTPException(404, "patient not found")
+    return patient
+
+
+async def _record_general_patient_read(db: AsyncSession, actor: CurrentActor,
+                                       patient_id: uuid.UUID, purpose: str,
+                                       fields: tuple[str, ...]) -> Patient:
+    _require_general_clinical_record_access(actor)
+    patient = await _active_patient_for_actor(db, actor, patient_id)
+    await record_clinical_access(db, actor.tenant_id, patient.id, actor.user_id,
+                                 "record.partial_read", purpose, fields)
+    return patient
+
+
 @router.post("/patient-contacts")
 async def add_patient_contact(data: PatientContactCreate, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.update")
-    patient = await db.scalar(select(Patient).where(Patient.id == data.patient_id, Patient.tenant_id == actor.tenant_id, Patient.active.is_(True)))
-    if not patient:
-        raise HTTPException(404, "patient not found")
+    _require_general_clinical_record_access(actor)
+    patient = await _active_patient_for_actor(db, actor, data.patient_id)
     contact = PatientContact(tenant_id=actor.tenant_id, **data.model_dump())
-    db.add(contact); await db.commit()
+    db.add(contact)
+    await db.flush()
+    await audit(db, actor.tenant_id, "patient.contact_added", "patient_contact", str(contact.id),
+                {"patient_id": str(patient.id), "relationship": contact.relationship}, None)
+    await db.commit()
     return {"id": str(contact.id), **{key: getattr(contact, key) for key in ("name", "relationship", "phone", "email", "is_emergency", "is_next_of_kin")}}
 
 
 @router.get("/patient-contacts/{patient_id}")
-async def list_patient_contacts(patient_id: uuid.UUID, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_patient_contacts(patient_id: uuid.UUID, purpose: str = Query(min_length=2, max_length=240),
+                                actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.read")
+    await _record_general_patient_read(db, actor, patient_id, purpose, ("contacts",))
     rows = (await db.scalars(select(PatientContact).where(PatientContact.tenant_id == actor.tenant_id, PatientContact.patient_id == patient_id).order_by(PatientContact.created_at.desc()))).all()
+    await db.commit()
     return [{"id": str(row.id), "name": row.name, "relationship": row.relationship, "phone": row.phone, "email": row.email, "is_emergency": row.is_emergency, "is_next_of_kin": row.is_next_of_kin} for row in rows]
 
 
 @router.post("/patient-documents")
 async def add_patient_document(data: PatientDocumentCreate, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.update")
-    patient = await db.scalar(select(Patient).where(Patient.id == data.patient_id, Patient.tenant_id == actor.tenant_id, Patient.active.is_(True)))
-    if not patient:
-        raise HTTPException(404, "patient not found")
+    _require_general_clinical_record_access(actor)
+    patient = await _active_patient_for_actor(db, actor, data.patient_id)
     record = PatientDocument(tenant_id=actor.tenant_id, uploaded_by=actor.user_id, **data.model_dump())
-    db.add(record); await db.commit()
+    db.add(record)
+    await db.flush()
+    await audit(db, actor.tenant_id, "patient.document_added", "patient_document", str(record.id),
+                {"patient_id": str(patient.id), "document_type": record.document_type}, None)
+    await db.commit()
     return {"id": str(record.id), "title": record.title, "document_type": record.document_type, "file_url": record.file_url}
 
 
 @router.get("/patient-documents/{patient_id}")
-async def list_patient_documents(patient_id: uuid.UUID, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_patient_documents(patient_id: uuid.UUID, purpose: str = Query(min_length=2, max_length=240),
+                                 actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.read")
+    await _record_general_patient_read(db, actor, patient_id, purpose, ("documents",))
     rows = (await db.scalars(select(PatientDocument).where(PatientDocument.tenant_id == actor.tenant_id, PatientDocument.patient_id == patient_id).order_by(PatientDocument.created_at.desc()))).all()
+    await db.commit()
     return [{"id": str(row.id), "title": row.title, "document_type": row.document_type, "file_url": row.file_url, "notes": row.notes, "created_at": row.created_at.isoformat()} for row in rows]
 
 
 @router.post("/patient-insurance")
 async def add_patient_insurance(data: PatientInsuranceCreate, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.update")
-    patient = await db.scalar(select(Patient).where(Patient.id == data.patient_id, Patient.tenant_id == actor.tenant_id, Patient.active.is_(True)))
-    if not patient:
-        raise HTTPException(404, "patient not found")
+    _require_general_clinical_record_access(actor)
+    patient = await _active_patient_for_actor(db, actor, data.patient_id)
     record = PatientInsurance(tenant_id=actor.tenant_id, **data.model_dump())
-    db.add(record); await db.commit()
+    db.add(record)
+    await db.flush()
+    await audit(db, actor.tenant_id, "patient.insurance_added", "patient_insurance", str(record.id),
+                {"patient_id": str(patient.id), "provider": record.provider}, None)
+    await db.commit()
     return {"id": str(record.id), "provider": record.provider, "policy_number": record.policy_number, "active": record.active}
 
 
 @router.get("/patient-insurance/{patient_id}")
-async def list_patient_insurance(patient_id: uuid.UUID, actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_patient_insurance(patient_id: uuid.UUID, purpose: str = Query(min_length=2, max_length=240),
+                                 actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.patients.read")
+    await _record_general_patient_read(db, actor, patient_id, purpose, ("insurance",))
     rows = (await db.scalars(select(PatientInsurance).where(PatientInsurance.tenant_id == actor.tenant_id, PatientInsurance.patient_id == patient_id).order_by(PatientInsurance.created_at.desc()))).all()
+    await db.commit()
     return [{"id": str(row.id), "provider": row.provider, "policy_number": row.policy_number, "member_number": row.member_number, "coverage_start": row.coverage_start.isoformat() if row.coverage_start else None, "coverage_end": row.coverage_end.isoformat() if row.coverage_end else None, "active": row.active} for row in rows]
 
 
@@ -305,8 +349,8 @@ async def list_prescriptions(actor: CurrentActor = Depends(current_actor),
             db, actor.tenant_id, "prescription", prescription.id)
         released = bool(authorization and authorization.status in {"authorized", "emergency_authorized"})
         may_read_locked = prescription.prescriber_id == actor.user_id or actor.role in {
-            "owner", "admin", "platform_admin", "hospital_administrator", "platform_super_admin",
-        }
+            "owner", "admin", "hospital_administrator",
+        } or actor.is_platform_administrator
         if not released and not may_read_locked:
             items.append({
                 "id": str(prescription.id), "patient_id": str(patient.id),

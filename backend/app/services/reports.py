@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, false, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.accounting import Account, JournalEntry, JournalLine, Payable, Receivable
+from app.models.accounting import Payable, Receivable
 from app.models.catalog import Product
 from app.models.clinical import ControlledDrugLog, Dispense, InsuranceClaim, Prescription
 from app.models.hospital import Admission, Bed, ClinicalInvoice, LabOrder, RadiologyOrder
@@ -50,55 +50,28 @@ async def aged_ledger_report(db: AsyncSession, tenant_id: uuid.UUID,
                 age = (as_of - item.due_date).days
                 bucket = "current" if age <= 0 else "1_30" if age <= 30 else "31_60" if age <= 60 else "61_90" if age <= 90 else "90_plus"
             result[key][bucket] += outstanding
-    return {"as_of": as_of.isoformat(), **{key: {bucket: str(value) for bucket, value in buckets.items()} for key, buckets in result.items()}}
+    return {"as_of": as_of.isoformat(), "balance_basis": "current_open_documents",
+            "note": "Current outstanding balances aged against this date; not a historical balance reconstruction.",
+            **{key: {bucket: str(value) for bucket, value in buckets.items()} for key, buckets in result.items()}}
 
 
 async def accounting_report(db: AsyncSession, tenant_id: uuid.UUID,
                            start: date | None = None, end: date | None = None,
                            reporting_timezone: ZoneInfo = ZoneInfo("Africa/Lagos")) -> dict[str, Any]:
-    lower, upper = _bounds(start, end, reporting_timezone)
-    statement = select(Account, JournalLine, JournalEntry).join(
-        JournalLine, JournalLine.account_id == Account.id).join(
-        JournalEntry, JournalEntry.id == JournalLine.journal_entry_id).where(
-            Account.tenant_id == tenant_id, JournalEntry.tenant_id == tenant_id,
-            JournalEntry.posted.is_(True), JournalEntry.approval_status == "approved")
-    if lower:
-        statement = statement.where(JournalEntry.created_at >= lower)
-    if upper:
-        statement = statement.where(JournalEntry.created_at <= upper)
-    rows = (await db.execute(statement)).all()
-    grouped: dict[uuid.UUID, dict[str, Any]] = {}
-    for account, line, _entry in rows:
-        item = grouped.setdefault(account.id, {"account_id": str(account.id), "code": account.code,
-            "name": account.name, "account_type": account.account_type,
-            "debit": Decimal("0"), "credit": Decimal("0")})
-        item["debit"] += Decimal(line.debit or 0)
-        item["credit"] += Decimal(line.credit or 0)
-    items = []
-    for item in sorted(grouped.values(), key=lambda value: value["code"]):
-        item["balance"] = item["debit"] - item["credit"]
-        for key in ("debit", "credit", "balance"):
-            item[key] = str(item[key])
-        items.append(item)
-    by_type: dict[str, list[dict[str, Any]]] = {}
-    for item in items:
-        by_type.setdefault(item["account_type"], []).append(item)
-    def total(account_type: str) -> Decimal:
-        return sum((Decimal(item["balance"]) for item in by_type.get(account_type, [])), Decimal("0"))
-    income = -(total("income") + total("revenue"))
-    expenses = total("expense")
-    assets = total("asset")
-    liabilities = total("liability")
-    equity = total("equity")
-    return {"period": {"start": start.isoformat() if start else None,
-                        "end": end.isoformat() if end else None},
-            "trial_balance": items,
-            "profit_and_loss": {"income": income.__str__(), "expenses": expenses.__str__(),
-                                 "net_profit": str(income - expenses)},
-            "balance_sheet": {"assets": assets.__str__(), "liabilities": str(-liabilities),
-                              "equity": str(-equity),
-                              "balanced": assets + liabilities + equity == 0},
-            "cash_flow": {"net_operating": str(income - expenses)}}
+    # Keep the reporting workspace consistent with the accounting workspace.
+    from app.services.accounting_reports import financial_statements, trial_balance
+    end = end or datetime.now(reporting_timezone).date()
+    statements = await financial_statements(db, tenant_id, start, end)
+    pnl, balance = statements["profit_and_loss"], statements["balance_sheet"]
+    return {"period": {"start": start.isoformat() if start else None, "end": end.isoformat()},
+            "trial_balance": await trial_balance(db, tenant_id, start, end),
+            "profit_and_loss": {"income": pnl["total_income"], "expenses": pnl["total_expenses"],
+                                "net_profit": pnl["net_profit"]},
+            "balance_sheet": {"assets": balance["total_assets"], "liabilities": balance["total_liabilities"],
+                              "equity": balance["total_equity"], "unclosed_earnings": balance["unclosed_earnings"],
+                              "balanced": balance["balanced"], "difference": balance["difference"]},
+            "cash_flow": {**statements["cash_flow"], "net_operating": None},
+            "cash_movement": statements["cash_movement"]}
 
 
 async def sales_report(db: AsyncSession, tenant_id: uuid.UUID,

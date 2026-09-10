@@ -9,6 +9,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import authorize
+from app.core.platform_roles import is_trusted_platform_role
 from app.core.security import (
     CurrentActor,
     assert_branch_access,
@@ -114,13 +115,13 @@ async def _resolve_role(
         raise HTTPException(404, "role not found")
     if (
         role.name.startswith("platform_")
-        and not actor.is_platform_super_admin
+        and not (actor.is_platform_super_admin and is_trusted_platform_role(role))
     ):
         # Any platform-named role (global or a tenant-local look-alike) is
         # off-limits to non-platform grantors; granting the true global one
         # requires platform privilege.
         raise HTTPException(403, "platform roles cannot be assigned to company staff")
-    if role.name == "owner" and actor.role not in {"owner", "platform_admin", "platform_super_admin"}:
+    if role.name == "owner" and actor.role != "owner" and not actor.is_platform_administrator:
         raise HTTPException(403, "only an owner can grant owner access")
     return role
 
@@ -626,7 +627,7 @@ async def update_employee_access(
     membership = await _membership_for_employee(db, employee)
     if not membership:
         raise HTTPException(404, "this employee does not have system access")
-    if membership.role == "owner" and actor.role not in {"owner", "platform_admin", "platform_super_admin"}:
+    if membership.role == "owner" and actor.role != "owner" and not actor.is_platform_administrator:
         raise HTTPException(403, "only an owner can change owner access")
     payload = data.model_dump(exclude_unset=True)
     if not payload:
@@ -701,7 +702,7 @@ async def remove_employee_role(
     membership = await _membership_for_employee(db, employee)
     if not membership:
         raise HTTPException(404, "this employee does not have system access")
-    if membership.role == "owner" and actor.role not in {"platform_admin", "platform_super_admin"}:
+    if membership.role == "owner" and not actor.is_platform_administrator:
         raise HTTPException(403, "only a platform administrator can remove owner access")
     await _require_no_open_cash_session(db, employee)
     await _ensure_active_owner_remains(db, membership, membership.active, "no_access")
@@ -755,7 +756,7 @@ async def set_employee_permission_override(
     membership = await _membership_for_employee(db, employee)
     if not membership:
         raise HTTPException(404, "this employee does not have system access")
-    if membership.role == "owner" and actor.role not in {"platform_admin", "platform_super_admin"}:
+    if membership.role == "owner" and not actor.is_platform_administrator:
         raise HTTPException(403, "only a platform administrator can change owner permissions")
     permission = await db.scalar(select(Permission).where(Permission.code == data.permission_code))
     if not permission:
@@ -820,7 +821,7 @@ async def revoke_employee_permission_override(
     membership = await _membership_for_employee(db, employee)
     if not membership:
         raise HTTPException(404, "this employee does not have system access")
-    if membership.role == "owner" and actor.role not in {"platform_admin", "platform_super_admin"}:
+    if membership.role == "owner" and not actor.is_platform_administrator:
         raise HTTPException(403, "only a platform administrator can change owner permissions")
     permission = await db.scalar(select(Permission).where(Permission.code == permission_code))
     if not permission:

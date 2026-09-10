@@ -233,7 +233,9 @@ async def seed_global_roles(db: AsyncSession) -> None:
     await seed_permissions(db)
     permissions = {item.code: item for item in (await db.scalars(select(Permission))).all()}
     for name, permission_codes in GLOBAL_ROLE_PERMISSIONS.items():
-        role = await db.scalar(select(Role).where(Role.tenant_id.is_(None), Role.name == name))
+        role = await db.scalar(select(Role).where(
+            Role.tenant_id.is_(None), Role.name == name,
+            Role.is_system.is_(True), Role.is_global.is_(True)))
         if not role:
             role = Role(tenant_id=None, name=name, description=f"Global {name} role",
                         is_system=True, is_global=True)

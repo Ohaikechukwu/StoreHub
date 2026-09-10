@@ -6,15 +6,19 @@ themselves via membership update, and passed the name-based platform guard on
 every platform route. These tests assert the identity-based boundary holds.
 """
 import uuid
+from datetime import timedelta
 
 import pytest
 from fastapi import HTTPException
+from fastapi import Request
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import models as _models  # noqa: F401 - registers all tables for the test schema
 from app.core.authorization import create_default_roles, seed_global_roles
-from app.core.security import hash_password, require_platform_super_admin
+from app.core.platform_roles import trusted_platform_role
+from app.core.security import current_actor, hash_password, issue_token, require_platform_super_admin
 from app.models.base import Base
 from app.models.organization import Tenant
 from app.models.rbac import Role
@@ -140,13 +144,93 @@ async def test_name_only_platform_membership_fails_platform_guard():
 
 
 @pytest.mark.asyncio
+async def test_missing_membership_is_rejected_without_a_server_error():
+    """A revoked or removed membership must fail closed before role resolution."""
+    engine, sessions = await make_session()
+    async with sessions() as db:
+        tenant = Tenant(name="Acme Retail", slug=f"acme-{uuid.uuid4().hex[:8]}")
+        user = User(email=f"unlinked-{uuid.uuid4().hex[:8]}@example.test", full_name="Unlinked",
+                    password_hash=hash_password("Correct!Horse1"))
+        db.add_all([tenant, user])
+        await db.commit()
+        token = issue_token(user.id, tenant.id, "staff", [], "access", timedelta(minutes=5))
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+        credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+
+        with pytest.raises(HTTPException) as excinfo:
+            await current_actor(request=request, credentials=credentials, db=db)
+        assert excinfo.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_non_system_global_platform_duplicate_is_not_trusted():
+    """A global look-alike created before the fix is never a platform identity."""
+    engine, sessions = await make_session()
+    async with sessions() as db:
+        tenant, owner, membership = await seed_owner_with_tenant(db)
+        fake = Role(tenant_id=None, name="platform_super_admin", description="legacy rogue",
+                    is_system=False, is_global=True)
+        db.add(fake)
+        await db.flush()
+        membership.role = fake.name
+        membership.role_id = fake.id
+
+        assert await trusted_platform_role(db, membership) is None
+
+        from app.core.security import CurrentActor, actor_is_platform_super_admin
+        actor = CurrentActor(
+            user_id=owner.id, tenant_id=tenant.id, role=fake.name,
+            branch_ids=set(), attributes={}, membership_attributes={},
+            is_platform_super_admin=await actor_is_platform_super_admin(db, membership),
+        )
+        with pytest.raises(HTTPException) as excinfo:
+            await require_platform_super_admin(actor=actor)
+        assert excinfo.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_true_super_admin_can_assign_seeded_platform_support_role():
+    """The reservation does not lock out legitimate support-role assignment."""
+    engine, sessions = await make_session()
+    async with sessions() as db:
+        tenant, owner, _membership = await seed_owner_with_tenant(db)
+        support_role = await db.scalar(select(Role).where(
+            Role.tenant_id.is_(None), Role.name == "platform_support",
+            Role.is_global.is_(True), Role.is_system.is_(True)))
+        assert support_role is not None
+        target = User(email=f"support-{uuid.uuid4().hex[:8]}@example.test", full_name="Support",
+                      password_hash=hash_password("Correct!Horse1"))
+        db.add(target)
+        await db.flush()
+        target_membership = TenantMembership(
+            tenant_id=tenant.id, user_id=target.id, role="staff", branch_ids=[])
+        db.add(target_membership)
+        await db.flush()
+
+        from app.api.auth import update_membership
+        from app.core.security import CurrentActor
+        actor = CurrentActor(
+            user_id=owner.id, tenant_id=tenant.id, role="owner", branch_ids=set(),
+            attributes={}, membership_attributes={}, platform_role="platform_super_admin",
+            is_platform_super_admin=True, is_platform_administrator=True,
+        )
+        await update_membership(
+            target.id,
+            MembershipUpdate(role="platform_support", role_id=str(support_role.id)),
+            actor=actor,
+            db=db,
+        )
+        assert target_membership.role_id == support_role.id
+
+
+@pytest.mark.asyncio
 async def test_true_global_role_membership_passes_platform_guard():
     engine, sessions = await make_session()
     async with sessions() as db:
         await seed_global_roles(db)
         global_role = await db.scalar(select(Role).where(
             Role.tenant_id.is_(None), Role.name == "platform_super_admin",
-            Role.is_global.is_(True)))
+            Role.is_global.is_(True), Role.is_system.is_(True)))
         assert global_role
         platform_tenant = Tenant(name="Platform", slug="platform")
         db.add(platform_tenant)

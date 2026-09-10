@@ -41,7 +41,7 @@ async def require_platform_portal_support(
     This deliberately grants no tenant-management capability to a
     ``platform_admin``; global super administrators retain that authority.
     """
-    if actor.role not in {"platform_super_admin", "platform_admin"}:
+    if not actor.is_platform_administrator:
         raise HTTPException(404, "not found")
     return actor
 

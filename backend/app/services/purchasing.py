@@ -10,11 +10,11 @@ from app.models.accounting import JournalEntry, JournalLine, Payable
 from app.models.catalog import Product, ProductPriceHistory
 from app.models.organization import Branch
 from app.models.purchasing import PurchaseOrder, PurchaseOrderLine, Supplier
+from app.services import product_category
 from app.services.accounting import account
 from app.services.audit import audit
 from app.services.catalog import supplied_or_generated_sku
 from app.services.common import money
-from app.services import product_category
 from app.services.inventory import adjust_stock
 
 
@@ -236,14 +236,26 @@ async def add_supplier_invoice_item(db: AsyncSession, tenant_id: uuid.UUID, orde
         candidate_expiry = candidate_expiry if isinstance(candidate_expiry, date) else date.fromisoformat(str(candidate_expiry))
         if candidate_expiry < date.today():
             raise ValueError("supplier invoice cannot contain already-expired stock")
-    markup_value = Decimal(str(payload["markup_value"]))
     pricing_method = payload.get("pricing_method", "multiplier")
     unit_cost_for_price = money(payload["unit_cost"])
-    if pricing_method == "multiplier":
+    markup_raw = payload.get("markup_value")
+    markup_value = Decimal(str(markup_raw)) if markup_raw is not None else None
+    if pricing_method == "manual":
+        # Sync/edge payloads skip Pydantic validation, so enforce this here
+        # rather than letting a missing key surface as a KeyError (500).
+        manual_price = payload.get("selling_price")
+        if manual_price is None or str(manual_price).strip() == "":
+            raise ValueError("a selling price is required when entering the price directly")
+        selling_price = money(manual_price)
+    elif pricing_method == "multiplier":
+        if markup_value is None:
+            raise ValueError("price multiplier is required")
         if markup_value <= 0:
             raise ValueError("price multiplier must be greater than zero")
         selling_price = money(unit_cost_for_price * markup_value)
     elif pricing_method == "markup_rate":
+        if markup_value is None:
+            raise ValueError("markup rate is required")
         selling_price = money(unit_cost_for_price * (Decimal(1) + markup_value))
     else:
         raise ValueError("unsupported pricing method")
@@ -545,7 +557,12 @@ async def receive_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_i
                 product.selling_price = line.selling_price
             if line.pricing_method:
                 product.pricing_method = line.pricing_method
-            if line.markup_value is not None:
+            # A direct price supersedes a prior markup rule.  Leaving the old
+            # value in place would make the product appear markup-priced even
+            # though its active selling price was entered manually.
+            if line.pricing_method == "manual":
+                product.markup_value = None
+            elif line.markup_value is not None:
                 product.markup_value = line.markup_value
             # An imported catalogue record does not become sellable merely by
             # appearing on a draft PO. Receipt confirms stock and promotes it

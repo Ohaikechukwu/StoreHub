@@ -1020,7 +1020,9 @@ async def pay_clinical_invoice(db: AsyncSession, tenant_id: uuid.UUID,
                        debit=0, credit=amount))
     ledger = await db.scalar(select(Receivable).where(
         Receivable.tenant_id == tenant_id, Receivable.source_type == "clinical_invoice",
-        Receivable.source_id == invoice.id, Receivable.status == "open"))
+        Receivable.source_id == invoice.id,
+        Receivable.status.in_(("open", "partially_paid")),
+    ).with_for_update())
     if ledger:
         ledger.received_amount += amount
         ledger.status = "paid" if ledger.received_amount >= ledger.amount else "partially_paid"

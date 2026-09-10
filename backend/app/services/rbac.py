@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import PLATFORM_ROLE_PREFIX
+from app.core.platform_roles import PLATFORM_ROLE_PREFIX, is_trusted_platform_role
 from app.core.authorization import (
     authorize,
     condition_matches,
@@ -127,7 +127,7 @@ async def get_authorization_context(db: AsyncSession, membership: TenantMembersh
             "denied_permissions": sorted(unconditional_denies),
             "licensed_modules": await get_member_modules(
                 db, membership.tenant_id, membership,
-                bool(role and role.name == "platform_super_admin" and role.is_global)),
+                bool(is_trusted_platform_role(role) and role.name == "platform_super_admin")),
             "policies": policies}
 
 

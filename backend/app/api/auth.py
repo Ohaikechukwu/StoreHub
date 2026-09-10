@@ -1,17 +1,17 @@
 import re
 import uuid
+import hashlib
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from jose import JWTError, jwt
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import authorize, create_default_roles
 from app.core.config import settings
+from app.core.platform_roles import PLATFORM_ROLE_PREFIX, is_trusted_platform_role
 from app.core.security import (
     CurrentActor,
-    PLATFORM_ROLE_PREFIX,
     actor_is_platform_super_admin,
     assert_branch_access,
     assert_user_administration_access,
@@ -37,7 +37,6 @@ from app.schemas.auth import (
     PasswordResetRequest,
     PortalActivationConfirm,
     PermissionCreate,
-    RefreshRequest,
     RoleCreate,
     RolePermissionUpdate,
     SecurityTokenResponse,
@@ -68,6 +67,7 @@ from app.services.rbac import replace_role_permissions as replace_role_permissio
 from app.services.security import (
     consume_security_token,
     issue_security_token,
+    queue_security_email,
     reset_password,
     verify_email,
 )
@@ -302,21 +302,15 @@ async def logout(request: Request, response: Response, db: AsyncSession = Depend
     refresh_token = request.cookies.get("superstore_refresh")
     if refresh_token:
         try:
-            claims = jwt.decode(
-                refresh_token, settings.jwt_secret, algorithms=[settings.jwt_algorithm]
-            )
-            if claims.get("type") == "refresh":
-                session_id = str(claims["sid"])
-                user_id = uuid.UUID(claims["sub"])
-                session = await db.scalar(select(AuthSession).where(
-                    AuthSession.session_id == session_id,
-                    AuthSession.user_id == user_id,
-                    AuthSession.revoked_at.is_(None),
-                ))
-                if session:
-                    session.revoked_at = datetime.now(timezone.utc)
-                    await db.commit()
-        except (JWTError, KeyError, ValueError, TypeError):
+            token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
+            session = await db.scalar(select(AuthSession).where(
+                AuthSession.refresh_token_hash == token_hash,
+                AuthSession.revoked_at.is_(None),
+            ))
+            if session:
+                session.revoked_at = datetime.now(timezone.utc)
+                await db.commit()
+        except (ValueError, TypeError):
             pass
     secure = settings.refresh_cookie_secure
     if secure is None:
@@ -545,41 +539,32 @@ async def revoke_session_chain(db: AsyncSession, user_id: uuid.UUID, session_id:
 
 
 @router.post("/refresh", response_model=TokenResponse)
-async def refresh(request: Request, response: Response, data: RefreshRequest | None = None,
-                  db: AsyncSession = Depends(get_db)):
-    refresh_token = (data.refresh_token if data else None) or request.cookies.get("superstore_refresh")
+async def refresh(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    # Refresh secrets are cookie-only. Accepting one in JSON would expose it
+    # to application code, browser history tooling, and request logging.
+    refresh_token = request.cookies.get("superstore_refresh")
     if not refresh_token:
         raise HTTPException(401, "refresh token is required")
-    try:
-        claims = jwt.decode(
-            refresh_token, settings.jwt_secret, algorithms=[settings.jwt_algorithm]
-        )
-        if claims.get("type") != "refresh":
-            raise ValueError("not a refresh token")
-        user_id = uuid.UUID(claims["sub"])
-        tenant_id = uuid.UUID(claims["tenant_id"])
-        session_id = str(claims["sid"])
-    except (JWTError, KeyError, ValueError, TypeError) as error:
-        raise HTTPException(401, "invalid refresh token") from error
-    user, membership = await get_active_membership(db, user_id, tenant_id)
+    token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
     session = await db.scalar(
         select(AuthSession).where(
-            AuthSession.session_id == session_id,
-            AuthSession.user_id == user_id,
-            AuthSession.tenant_id == tenant_id,
-            AuthSession.revoked_at.is_(None),
+            AuthSession.refresh_token_hash == token_hash,
         )
     )
-    if not session or session.expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
+    if not session:
+        raise HTTPException(401, "refresh session is invalid or revoked")
+    user_id = session.user_id
+    tenant_id = session.tenant_id
+    session_id = session.session_id
+    user, membership = await get_active_membership(db, user_id, tenant_id)
+    if (session.revoked_at is not None
+            or session.expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)):
         # A valid signature on an already-rotated session means replay — the
         # legitimate owner rotated past this token, so whoever presents it
         # holds a stale secret. Treat compromise of the chain as the default
         # explanation and revoke every descendant of that session.
         replayed = await db.scalar(
-            select(AuthSession).where(
-                AuthSession.session_id == session_id,
-                AuthSession.revoked_at.is_not(None),
-            )
+            select(AuthSession).where(AuthSession.session_id == session_id, AuthSession.revoked_at.is_not(None))
         )
         if replayed:
             await revoke_session_chain(db, user_id, session_id)
@@ -592,14 +577,21 @@ async def refresh(request: Request, response: Response, data: RefreshRequest | N
     tokens = await rotate_authenticated_session(db, membership, user.id, session)
     await db.commit()
     _set_refresh_cookie(response, tokens["refresh_token"])
+    tenant = await db.get(Tenant, tenant_id)
     return {"access_token": tokens["access_token"], "token_type": tokens["token_type"],
-            "password_change_required": user.password_must_change}
+            "password_change_required": user.password_must_change,
+            "tenant_public_id": str(tenant.public_id) if tenant else None}
 
 
 @router.post("/password/forgot", response_model=SecurityTokenResponse)
 async def request_password_reset(data: PasswordResetRequest, db: AsyncSession = Depends(get_db)):
     user = await db.scalar(select(User).where(User.email == str(data.email).lower()))
     token = await issue_security_token(db, user, "password_reset") if user and user.active else None
+    if user and token:
+        await queue_security_email(
+            db, user, "password_reset",
+            f"{settings.password_reset_url}?token={token}",
+        )
     await db.commit()
     # Never disclose whether the email exists. Development can expose the token
     # until an email provider is configured; production returns only the generic status.
@@ -644,6 +636,10 @@ async def request_email_verification(
     if not user:
         raise HTTPException(404, "user not found")
     token = await issue_security_token(db, user, "email_verification")
+    await queue_security_email(
+        db, user, "email_verification",
+        f"{settings.email_verification_url}?token={token}",
+    )
     await db.commit()
     return {
         "status": "verification instructions were queued",
@@ -947,12 +943,7 @@ async def update_membership(
     if (
         role
         and role.name.startswith("platform_")
-        and not (
-            role.is_global
-            and role.tenant_id is None
-            and role.name == "platform_super_admin"
-            and actor.is_platform_super_admin
-        )
+        and not (actor.is_platform_super_admin and is_trusted_platform_role(role))
     ):
         # Platform-named roles are reserved. Granting the true global platform
         # role requires platform privilege on the *grantor's* side; a
@@ -963,7 +954,7 @@ async def update_membership(
         raise HTTPException(403, "only an owner can grant owner access")
     if "licensed_modules" in data.attributes:
         raise HTTPException(403, "module access is managed by a platform super administrator")
-    if not role and data.role.startswith(PLATFORM_ROLE_PREFIX):
+    if not role and data.role.casefold().startswith(PLATFORM_ROLE_PREFIX):
         # No Role row matched the requested name. Storing the raw string would
         # let a name alone occupy a role that name-based checks once trusted.
         raise HTTPException(403, "unknown role")

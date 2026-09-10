@@ -12,7 +12,7 @@ from app.models.sales import HeldSale, Payment, Sale, SaleReturn
 from app.models.store import (Customer, CustomerFollowUp, CustomerLoyaltyAccount,
                               CustomerNote, Expense, LoyaltyProgram,
                               LoyaltyTransaction, TaxRate)
-from app.services.accounting import account
+from app.services.accounting import account, exact_money
 from app.services.audit import audit
 from app.services.common import money
 
@@ -91,6 +91,19 @@ async def create_tax_rate(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[
 
 
 async def create_expense(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any], device_id: str):
+    # Account 2100 is PAYE withholding, not an expense input-tax account.
+    # Do not silently debit payroll liabilities while tax recovery policy is unconfigured.
+    if Decimal(str(payload.get("tax_amount") or 0)) != 0:
+        raise ValueError("tax-bearing expenses require a reviewed input-tax account mapping; posting is blocked to protect the ledger")
+    payment_accounts = {"cash": ("1000", "Cash on hand"), "card": ("1010", "Card clearing"),
+                        "bank_transfer": ("1020", "Bank transfers"), "mobile_money": ("1030", "Mobile money")}
+    payment_method = payload.get("payment_method", "cash")
+    if payment_method not in payment_accounts:
+        raise ValueError("select a supported expense payment method")
+    amount = exact_money(payload["amount"])
+    if amount <= 0:
+        raise ValueError("expense amount must be positive")
+    payload = {**payload, "amount": amount, "payment_method": payment_method}
     if payload.get("branch_id"):
         branch = await db.scalar(select(Branch).where(
             Branch.id == uuid.UUID(str(payload["branch_id"])), Branch.tenant_id == tenant_id,
@@ -101,8 +114,9 @@ async def create_expense(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[s
     db.add(expense)
     await db.flush()
     expense_account = await account(db, tenant_id, "5100", "Operating expenses", "expense")
-    tax_account = await account(db, tenant_id, "2100", "Tax payable", "liability")
-    cash = await account(db, tenant_id, "1000", "Cash and bank", "asset")
+    cash = await account(db, tenant_id, *payment_accounts[payment_method], "asset")
+    if not cash.active or not expense_account.active:
+        raise ValueError("expense or payment account is inactive")
     total = Decimal(expense.amount) + Decimal(expense.tax_amount or 0)
     journal = JournalEntry(tenant_id=tenant_id, reference_type="expense", reference_id=expense.id,
                            description=expense.description)
@@ -110,9 +124,6 @@ async def create_expense(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[s
     await db.flush()
     db.add(JournalLine(journal_entry_id=journal.id, account_id=expense_account.id,
                        debit=expense.amount, credit=0))
-    if expense.tax_amount:
-        db.add(JournalLine(journal_entry_id=journal.id, account_id=tax_account.id,
-                           debit=expense.tax_amount, credit=0))
     db.add(JournalLine(journal_entry_id=journal.id, account_id=cash.id,
                        debit=0, credit=total))
     await audit(db, tenant_id, "expense.posted", "expense", str(expense.id),

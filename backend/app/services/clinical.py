@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import nullslast, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import JournalEntry, JournalLine, Receivable
@@ -19,11 +19,10 @@ from app.models.clinical import (
     Prescription,
     PrescriptionLine,
 )
-from app.models.inventory import ProductBatch
 from app.models.organization import Branch
 from app.services.accounting import account
 from app.services.audit import audit
-from app.services.inventory import adjust_stock
+from app.services.inventory import allocate_stock_batch, allocate_stock_batches, adjust_stock
 from app.services.service_authorization import (
     assert_service_released,
     authorize_invoice,
@@ -167,15 +166,64 @@ async def dispense_prescription(db: AsyncSession, tenant_id: uuid.UUID, dispense
             return existing
     prescription = await db.scalar(select(Prescription).where(
         Prescription.id == uuid.UUID(str(payload["prescription_id"])),
-        Prescription.tenant_id == tenant_id, Prescription.status == "active"))
+        Prescription.tenant_id == tenant_id, Prescription.status == "active",
+    ).with_for_update())
     branch = await db.scalar(select(Branch).where(
         Branch.id == uuid.UUID(str(payload["branch_id"])), Branch.tenant_id == tenant_id,
         Branch.active.is_(True)))
     if not prescription or not branch:
         raise ValueError("active prescription or branch not found")
     await assert_service_released(db, tenant_id, "prescription", prescription.id)
-    prescribed = {str(line.product_id): line for line in (await db.scalars(
-        select(PrescriptionLine).where(PrescriptionLine.prescription_id == prescription.id))).all()}
+    raw_lines = payload.get("lines") or []
+    if not raw_lines:
+        raise ValueError("a dispense requires at least one line")
+    prescribed: dict[uuid.UUID, Decimal] = {}
+    for line in (await db.scalars(select(PrescriptionLine).where(
+        PrescriptionLine.prescription_id == prescription.id))).all():
+        prescribed[line.product_id] = prescribed.get(line.product_id, Decimal("0")) + Decimal(line.quantity)
+    previously_dispensed: dict[uuid.UUID, Decimal] = {}
+    previous_rows = (await db.execute(select(DispenseLine.product_id, DispenseLine.quantity).join(
+        Dispense, Dispense.id == DispenseLine.dispense_id,
+    ).where(Dispense.tenant_id == tenant_id, Dispense.prescription_id == prescription.id))).all()
+    for product_id, quantity in previous_rows:
+        previously_dispensed[product_id] = previously_dispensed.get(product_id, Decimal("0")) + Decimal(quantity)
+    requested_by_product: dict[uuid.UUID, Decimal] = {}
+    for raw in sorted(raw_lines, key=lambda item: (str(item["product_id"]), str(item.get("batch_number") or ""))):
+        product_id = uuid.UUID(str(raw["product_id"]))
+        quantity = Decimal(str(raw["quantity"]))
+        if quantity <= 0:
+            raise ValueError("dispense quantity must be positive")
+        requested_by_product[product_id] = requested_by_product.get(product_id, Decimal("0")) + quantity
+    for product_id, requested_quantity in requested_by_product.items():
+        remaining_prescribed = prescribed.get(product_id, Decimal("0")) - previously_dispensed.get(
+            product_id, Decimal("0"))
+        if requested_quantity > remaining_prescribed:
+            raise ValueError("dispensed quantity exceeds prescription")
+    products: dict[uuid.UUID, Product] = {}
+    prepared_allocations: list[tuple[Product, uuid.UUID, list[dict[str, Any]]]] = []
+    for raw in sorted(raw_lines, key=lambda item: (str(item["product_id"]), str(item.get("batch_number") or ""))):
+        product_id = uuid.UUID(str(raw["product_id"]))
+        requested_quantity = Decimal(str(raw["quantity"]))
+        product = products.get(product_id)
+        if not product:
+            product = await db.scalar(select(Product).where(
+                Product.id == product_id, Product.tenant_id == tenant_id, Product.active.is_(True)))
+            if not product:
+                raise ValueError("prescribed product is not available")
+            products[product_id] = product
+        requested_batch = raw.get("batch_number")
+        if requested_batch:
+            allocations = await allocate_stock_batch(
+                db, tenant_id, branch.id, product_id, str(requested_batch), requested_quantity,
+            )
+        else:
+            allocations = await allocate_stock_batches(
+                db, tenant_id, branch.id, product_id, requested_quantity, product,
+            )
+        if product.controlled and any(item["batch_number"] is None for item in allocations):
+            raise ValueError("controlled medicine requires an available valid batch")
+        prepared_allocations.append((product, product_id, allocations))
+
     dispense = Dispense(tenant_id=tenant_id, prescription_id=prescription.id,
                         branch_id=branch.id, dispenser_id=dispenser_id, notes=payload.get("notes"))
     if requested_dispense_id:
@@ -183,61 +231,22 @@ async def dispense_prescription(db: AsyncSession, tenant_id: uuid.UUID, dispense
     db.add(dispense)
     await db.flush()
     total_cost = Decimal(0)
-    for raw in payload["lines"]:
-        product_id = str(raw["product_id"])
-        line = prescribed.get(product_id)
-        requested_quantity = Decimal(str(raw["quantity"]))
-        if not line or requested_quantity > line.quantity:
-            raise ValueError("dispensed quantity exceeds prescription")
-        product = await db.scalar(select(Product).where(
-            Product.id == uuid.UUID(product_id), Product.tenant_id == tenant_id))
-        requested_batch = raw.get("batch_number")
-        batches = []
-        if requested_batch:
-            batch = await db.scalar(select(ProductBatch).where(
-                ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == branch.id,
-                ProductBatch.product_id == uuid.UUID(product_id),
-                ProductBatch.batch_number == requested_batch))
-            batches = [batch] if batch else []
-        else:
-            batches = list((await db.scalars(select(ProductBatch).where(
-                ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == branch.id,
-                ProductBatch.product_id == uuid.UUID(product_id), ProductBatch.quantity > 0,
-                (ProductBatch.expiry_date.is_(None) |
-                 (ProductBatch.expiry_date >= datetime.now(timezone.utc).date()))
-            ).order_by(nullslast(ProductBatch.expiry_date), ProductBatch.created_at))).all())
-        if product and product.controlled and not batches:
-            raise ValueError("controlled medicine requires an available valid batch")
-        quantity_left = requested_quantity
-        allocations = []
-        for batch in batches:
-            if not batch or batch.quantity <= 0:
-                continue
-            if batch.expiry_date and batch.expiry_date < datetime.now(timezone.utc).date():
-                raise ValueError("selected medicine batch has expired")
-            allocation = min(quantity_left, batch.quantity)
-            allocations.append((batch, allocation))
-            quantity_left -= allocation
-            if quantity_left <= 0:
-                break
-        if quantity_left > 0:
-            if requested_batch or product and product.controlled:
-                raise ValueError("insufficient valid batch stock for dispensing")
-            allocations = [(None, requested_quantity)]
-        for batch, allocation in allocations:
+    for product, product_id, allocations in prepared_allocations:
+        for allocation in allocations:
+            allocated_quantity = Decimal(allocation["quantity"])
             movement = await adjust_stock(db, tenant_id, {
-                "branch_id": str(branch.id), "product_id": product_id,
-                "quantity": str(-allocation), "movement_type": "dispense",
-                "batch_number": batch.batch_number if batch else None,
+                "branch_id": str(branch.id), "product_id": str(product_id),
+                "quantity": str(-allocated_quantity), "movement_type": "dispense",
+                "batch_number": allocation["batch_number"],
                 "reason": str(prescription.id),
             }, device_id, "dispense", dispense.id)
-            total_cost += Decimal(str(movement["unit_cost"])) * allocation
-            db.add(DispenseLine(dispense_id=dispense.id, product_id=uuid.UUID(product_id),
-                                quantity=allocation, batch_number=batch.batch_number if batch else None))
-            if product and product.controlled:
+            total_cost += Decimal(str(movement["unit_cost"])) * allocated_quantity
+            db.add(DispenseLine(dispense_id=dispense.id, product_id=product_id,
+                                quantity=allocated_quantity, batch_number=allocation["batch_number"]))
+            if product.controlled:
                 db.add(ControlledDrugLog(
                     tenant_id=tenant_id, dispense_id=dispense.id, product_id=product.id,
-                    batch_number=batch.batch_number if batch else None, quantity=allocation,
+                    batch_number=allocation["batch_number"], quantity=allocated_quantity,
                     patient_id=prescription.patient_id, prescriber_id=prescription.prescriber_id,
                     dispenser_id=dispenser_id, reason="prescription dispense"))
     prescription.status = "dispensed"
@@ -445,7 +454,9 @@ async def pay_pharmacy_invoice(db: AsyncSession, tenant_id: uuid.UUID, invoice_i
                        debit=0, credit=amount))
     ledger = await db.scalar(select(Receivable).where(
         Receivable.tenant_id == tenant_id, Receivable.source_type == "pharmacy_invoice",
-        Receivable.source_id == invoice.id, Receivable.status == "open"))
+        Receivable.source_id == invoice.id,
+        Receivable.status.in_(("open", "partially_paid")),
+    ).with_for_update())
     if ledger:
         ledger.received_amount += amount
         ledger.status = "paid" if ledger.received_amount >= ledger.amount else "partially_paid"

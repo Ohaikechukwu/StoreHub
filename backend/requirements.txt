@@ -11,10 +11,12 @@ alembic>=1.13,<2
 pydantic>=2.8,<3
 pydantic-settings>=2.4,<3
 email-validator>=2.2,<3
-python-jose[cryptography]>=3.4,<4
+# Only HMAC JWTs are accepted by this service. PyJWT avoids python-jose's
+# unfixable pure-Python ecdsa dependency and cryptography provides Fernet.
+PyJWT>=2.13,<3
 passlib[bcrypt]>=1.7,<2
 bcrypt>=4.0,<5
 boto3>=1.35,<2
 twilio>=9,<10
 httpx>=0.27,<1
-cryptography>=42,<44
+cryptography>=50.0.1,<51

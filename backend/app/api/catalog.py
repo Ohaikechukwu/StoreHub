@@ -7,6 +7,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import authorize, create_default_roles, require_permission
+from app.core.config import settings
 from app.core.licensing import (LICENSED_MODULES, get_licensed_modules,
                                 normalize_enabled_modules)
 from app.core.security import CurrentActor, assert_branch_access, current_actor
@@ -75,6 +76,12 @@ def slugify(value: str) -> str:
 
 @router.post("/tenants")
 async def create_tenant(data: TenantCreate, db: AsyncSession = Depends(get_db)):
+    # Controlled signup, licensed company creation, and platform provisioning
+    # are the only production paths. Keeping this bootstrap helper reachable
+    # on an internet-facing deployment creates orphan tenants without an owner
+    # or entitlement record.
+    if settings.environment.lower() != "development":
+        raise HTTPException(404, "not found")
     tenant = Tenant(name=data.name, slug=data.slug or slugify(data.name),
                     custom_domain=data.custom_domain, currency=data.currency.upper())
     db.add(tenant)
@@ -355,9 +362,14 @@ async def classify_products(data: ProductServiceAreaBulkUpdate,
 async def auto_classify_service_area(assume_all_drugs: bool = Query(default=False),
                                      actor: CurrentActor = Depends(current_actor),
                                      db: AsyncSession = Depends(get_db)):
-    """Classify legacy imports conservatively, or all products when explicitly confirmed."""
+    """Classify only legacy products that have never been assigned an area.
+
+    A product's category is not its operational workspace.  In particular, a
+    pharmacy-category item may intentionally be sold by the Store team, so a
+    bulk helper must never overwrite an existing Store/Pharmacy/Lab decision.
+    """
     await authorize(db, actor, "catalog.product.update")
-    filters = [Product.tenant_id == actor.tenant_id]
+    filters = [Product.tenant_id == actor.tenant_id, Product.service_area.is_(None)]
     if not assume_all_drugs:
         filters.append(func.lower(func.coalesce(Product.category, "")).in_([
             "pharmacy", "drug", "drugs", "medicine", "medicines"
@@ -366,10 +378,10 @@ async def auto_classify_service_area(assume_all_drugs: bool = Query(default=Fals
     updated = int(result.rowcount or 0)
     await audit(db, actor.tenant_id, "product.service_area_bulk_changed", "product_catalogue",
                 str(actor.tenant_id), {"updated": updated, "to": "pharmacy",
-                "rule": "explicit_all_drugs" if assume_all_drugs else "category"}, str(actor.user_id))
+                "rule": "unclassified_all_drugs" if assume_all_drugs else "unclassified_category"}, str(actor.user_id))
     await db.commit()
     return {"updated": updated, "service_area": "pharmacy",
-            "rule": "explicit_all_drugs" if assume_all_drugs else "category"}
+            "rule": "unclassified_all_drugs" if assume_all_drugs else "unclassified_category"}
 
 
 @router.get("/product-categories")

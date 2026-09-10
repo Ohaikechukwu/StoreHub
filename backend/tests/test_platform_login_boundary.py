@@ -115,6 +115,12 @@ async def test_platform_super_admin_can_sign_in_to_the_platform_tenant():
         tenant, ((admin, membership),) = await seed_platform_tenant(
             db, (f"root-{uuid.uuid4().hex[:8]}@example.test", "Root Admin",
                  "Correct!Horse1", "platform_super_admin"))
+        global_role = await db.scalar(select(Role).where(
+            Role.tenant_id.is_(None), Role.name == "platform_super_admin",
+            Role.is_global.is_(True), Role.is_system.is_(True)))
+        assert global_role is not None
+        membership.role_id = global_role.id
+        await db.commit()
 
         user, authenticated_membership = await authenticate_user(
             db, tenant.public_id, admin.email, "Correct!Horse1")
@@ -137,9 +143,14 @@ async def test_platform_super_admin_can_materialize_a_session_in_any_company():
     engine, sessions = await make_session()
     async with sessions() as db:
         await seed_global_roles(db)
-        tenant, ((admin, _),) = await seed_platform_tenant(
+        tenant, ((admin, membership),) = await seed_platform_tenant(
             db, (f"root-{uuid.uuid4().hex[:8]}@example.test", "Root Admin",
                  "Correct!Horse1", "platform_super_admin"))
+        global_role = await db.scalar(select(Role).where(
+            Role.tenant_id.is_(None), Role.name == "platform_super_admin",
+            Role.is_global.is_(True), Role.is_system.is_(True)))
+        assert global_role is not None
+        membership.role_id = global_role.id
         company = Tenant(name="Acme Health", slug=f"acme-{uuid.uuid4().hex[:8]}")
         db.add(company)
         await db.commit()

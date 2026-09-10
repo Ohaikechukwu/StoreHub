@@ -18,7 +18,11 @@ class Settings(BaseSettings):
     refresh_cookie_secure: bool | None = None
     refresh_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     refresh_cookie_path: str = "/api/v1/auth"
-    jwt_algorithm: str = "HS256"
+    # The API is both the only token issuer and verifier. A single fixed
+    # symmetric algorithm eliminates algorithm-confusion configuration paths.
+    jwt_algorithm: Literal["HS256"] = "HS256"
+    jwt_issuer: str = "superstore-health-suite-api"
+    jwt_audience: str = "superstore-health-suite-api"
     auto_create_schema: bool = True
     sync_worker_interval_seconds: float = 5.0
     sync_worker_batch_size: int = 50
@@ -64,6 +68,8 @@ class Settings(BaseSettings):
     license_payment_success_url: str = "http://localhost:3000/billing/status"
     license_payment_cancel_url: str = "http://localhost:3000/subscribe"
     patient_portal_activation_url: str = "http://localhost:3000/patient-portal/activate"
+    password_reset_url: str = "http://localhost:3000/reset-password"
+    email_verification_url: str = "http://localhost:3000/verify-email"
     patient_portal_payment_success_url: str = "http://localhost:3000/patient-portal/invoices"
     # Communication-provider secrets belong to the deployment, never to a
     # tenant's settings record.  Tenants may choose from providers that this
@@ -133,6 +139,8 @@ class Settings(BaseSettings):
             errors.append("MFA_ENCRYPTION_KEY must be configured")
         if not self.tenant_secret_encryption_key:
             errors.append("TENANT_SECRET_ENCRYPTION_KEY must be configured")
+        if self.expose_dev_tokens:
+            errors.append("EXPOSE_DEV_TOKENS must be false")
         if not self.redis_url:
             errors.append("REDIS_URL must be configured")
         if not self.metrics_token:
@@ -147,6 +155,10 @@ class Settings(BaseSettings):
             errors.append("REFRESH_COOKIE_SAMESITE=none requires REFRESH_COOKIE_SECURE=true")
         if self.twilio_status_callback_url and not self.twilio_status_callback_url.startswith("https://"):
             errors.append("TWILIO_STATUS_CALLBACK_URL must use HTTPS")
+        for name, value in (("PASSWORD_RESET_URL", self.password_reset_url),
+                            ("EMAIL_VERIFICATION_URL", self.email_verification_url)):
+            if not value.startswith("https://"):
+                errors.append(f"{name} must use HTTPS")
         if errors:
             raise ValueError("Production configuration invalid: " + "; ".join(errors))
         return self

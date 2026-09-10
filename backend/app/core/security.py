@@ -1,20 +1,21 @@
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable
 
+import jwt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
+from jwt import InvalidTokenError
 from passlib.context import CryptContext
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.platform_roles import trusted_platform_role
 from app.core.request_context import set_audit_actor
 from app.db.session import get_db
 from app.models.organization import Employee, Tenant
-from app.models.rbac import Role
 from app.models.security import AuthSession
 from app.models.user import TenantMembership, User
 
@@ -30,33 +31,16 @@ class CurrentActor:
     branch_ids: set[uuid.UUID]
     attributes: dict
     membership_attributes: dict
-    # True only when the membership's role identity is the seeded global
-    # platform Role row — never derivable from the role name string, which a
-    # tenant owner can mint for a tenant-local role.
+    # Derived only from the membership's seeded global Role row.
+    platform_role: str | None = None
     is_platform_super_admin: bool = False
+    is_platform_administrator: bool = False
 
 
-PLATFORM_ROLE_PREFIX = "platform_"
-
-
-async def is_global_platform_role(db: AsyncSession, role_id: uuid.UUID | None,
-                                  role_name: str | None) -> bool:
-    """Whether a membership's role identity is the true global platform role.
-
-    Platform privilege is decided by role *identity* (the seeded global Role
-    row with ``is_global`` set), never by the role *name string*: a tenant
-    owner could otherwise create a tenant-local role named
-    ``platform_super_admin``, self-assign it, and pass name-based checks.
-    """
-    if not role_id:
-        return False
-    role = await db.get(Role, role_id)
-    return bool(role and role.is_global and role.tenant_id is None
-                and role.name == "platform_super_admin")
-
-
-async def actor_is_platform_super_admin(db: AsyncSession, membership: TenantMembership) -> bool:
-    return await is_global_platform_role(db, membership.role_id, membership.role)
+async def actor_is_platform_super_admin(
+    db: AsyncSession, membership: TenantMembership | None,
+) -> bool:
+    return await trusted_platform_role(db, membership) == "platform_super_admin"
 
 
 def is_tenant_platform_administrator(actor: CurrentActor) -> bool:
@@ -65,12 +49,9 @@ def is_tenant_platform_administrator(actor: CurrentActor) -> bool:
     ``platform_admin`` is deliberately scoped by its TenantMembership.  Only
     ``platform_super_admin`` may materialise a session in another tenant.
 
-    Name-based and intentionally limited to the ordinary ``platform_admin``
-    tenant role; platform-super-admin privilege itself must use the
-    identity-based ``actor.is_platform_super_admin``.  (Currently unused;
-    retained for the documented distinction.)
+    Both roles must be seeded global roles resolved during authentication.
     """
-    return actor.role == "platform_admin"
+    return actor.is_platform_administrator
 
 
 def hash_password(password: str) -> str:
@@ -85,7 +66,8 @@ def issue_token(user_id: uuid.UUID, tenant_id: uuid.UUID, role: str,
                 branch_ids: list[str], token_type: str, lifetime: timedelta,
                 session_id: str | None = None) -> str:
     now = datetime.now(timezone.utc)
-    claims = {"sub": str(user_id), "tenant_id": str(tenant_id), "role": role,
+    claims = {"iss": settings.jwt_issuer, "aud": settings.jwt_audience,
+              "sub": str(user_id), "tenant_id": str(tenant_id), "role": role,
                       "branch_ids": branch_ids, "type": token_type, "iat": now,
                       "exp": now + lifetime}
     if session_id:
@@ -94,14 +76,13 @@ def issue_token(user_id: uuid.UUID, tenant_id: uuid.UUID, role: str,
 
 
 def issue_token_pair(membership: TenantMembership, user_id: uuid.UUID,
-                     session_id: str | None = None) -> dict[str, str]:
+                     session_id: str | None = None, refresh_token: str | None = None) -> dict[str, str]:
     access = issue_token(user_id, membership.tenant_id, membership.role,
                          membership.branch_ids or [], "access",
                          timedelta(minutes=settings.access_token_minutes), session_id)
-    refresh = issue_token(user_id, membership.tenant_id, membership.role,
-                          membership.branch_ids or [], "refresh",
-                         timedelta(days=settings.refresh_token_days), session_id)
-    return {"access_token": access, "refresh_token": refresh, "token_type": "bearer"}
+    if not refresh_token:
+        raise ValueError("an opaque refresh token is required for an authenticated session")
+    return {"access_token": access, "refresh_token": refresh_token, "token_type": "bearer"}
 
 
 async def current_actor(
@@ -113,13 +94,15 @@ async def current_actor(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication required")
     try:
         claims = jwt.decode(credentials.credentials, settings.jwt_secret,
-                            algorithms=[settings.jwt_algorithm])
+                            algorithms=[settings.jwt_algorithm],
+                            issuer=settings.jwt_issuer, audience=settings.jwt_audience,
+                            options={"require": ["exp", "iat", "iss", "aud", "sub"]})
         if claims.get("type") != "access":
             raise ValueError("not an access token")
         user_id = uuid.UUID(claims["sub"])
         tenant_id = uuid.UUID(claims["tenant_id"])
         session_id = str(claims.get("sid") or "")
-    except (JWTError, KeyError, ValueError, TypeError) as error:
+    except (InvalidTokenError, KeyError, ValueError, TypeError) as error:
         raise HTTPException(status_code=401, detail="invalid access token") from error
     if session_id:
         # Logout, password resets, and admin revocations all set revoked_at.
@@ -131,14 +114,29 @@ async def current_actor(
         ))
         if not session:
             raise HTTPException(status_code=401, detail="session revoked")
-    user = await db.get(User, user_id)
+    actor = await load_active_actor(
+        db, user_id, tenant_id,
+        allow_password_change=request.url.path == "/api/v1/auth/password",
+    )
+    set_audit_actor(user_id)
+    return actor
+
+
+async def load_active_actor(
+    db: AsyncSession, user_id: uuid.UUID, tenant_id: uuid.UUID, *,
+    allow_password_change: bool = False,
+) -> CurrentActor:
+    """Reload current identity and scope for both HTTP requests and queued work."""
+    user = await db.get(User, user_id, populate_existing=True)
     membership = await db.scalar(select(TenantMembership).where(
         TenantMembership.user_id == user_id, TenantMembership.tenant_id == tenant_id,
         TenantMembership.active.is_(True)))
     tenant = await db.get(Tenant, tenant_id)
-    platform_privilege = await actor_is_platform_super_admin(db, membership)
-    if (not user or not user.active or not tenant or not membership
-            or (not tenant.active and not platform_privilege)):
+    if not user or not user.active or not tenant or not membership:
+        raise HTTPException(status_code=401, detail="inactive user or membership")
+    platform_role = await trusted_platform_role(db, membership)
+    platform_privilege = platform_role == "platform_super_admin"
+    if not tenant.active and not platform_privilege:
         raise HTTPException(status_code=401, detail="inactive user or membership")
     # An offline-only company is served from its enrolled store-local API.
     # The cloud continues to receive edge replication and permits platform
@@ -147,7 +145,7 @@ async def current_actor(
     if (not settings.edge_mode and tenant.operating_mode == "offline"
             and not platform_privilege):
         raise HTTPException(status_code=404, detail="workspace is hosted on its local store node")
-    if user.password_must_change and request.url.path != "/api/v1/auth/password":
+    if user.password_must_change and not allow_password_change:
         raise HTTPException(status_code=403, detail="password change required")
     primary_branch_id = await db.scalar(
         select(Employee.branch_id).where(
@@ -155,13 +153,16 @@ async def current_actor(
             Employee.user_id == user_id,
         ).limit(1)
     )
-    set_audit_actor(user_id)
     membership_branch_ids = {uuid.UUID(str(item)) for item in (membership.branch_ids or [])}
     return CurrentActor(user_id=user_id, tenant_id=tenant_id, role=membership.role,
                         branch_ids={primary_branch_id} if primary_branch_id else membership_branch_ids,
                         attributes=user.attributes or {},
                         membership_attributes=membership.attributes or {},
-                        is_platform_super_admin=platform_privilege)
+                        platform_role=platform_role,
+                        is_platform_super_admin=platform_privilege,
+                        is_platform_administrator=platform_role in {
+                            "platform_super_admin", "platform_admin",
+                        })
 
 
 def require_roles(*roles: str) -> Callable:

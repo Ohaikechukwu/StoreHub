@@ -213,7 +213,7 @@ async def apply_edge_command(db: AsyncSession, node: StoreNode, command_type: st
     if not set(declared_branches).issubset(set(node.branch_ids or [])):
         raise ValueError("edge command is outside this store node's assigned branches")
     actor = await edge_actor(db, node, actor_user_id)
-    if actor.branch_ids and not {uuid.UUID(branch) for branch in declared_branches}.issubset(actor.branch_ids):
+    if not {uuid.UUID(branch) for branch in declared_branches}.issubset(actor.branch_ids):
         raise ValueError("edge command actor is outside the assigned branch scope")
     permission_map = {
         "cash_session.open": "cash_sessions.open", "cash_session.close": "cash_sessions.close",
