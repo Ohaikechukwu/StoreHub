@@ -2,7 +2,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, UUIDAuditMixin
@@ -36,12 +36,21 @@ class JournalEntry(UUIDAuditMixin, Base):
     reversal_of_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("journal_entries.id"), nullable=True)
     reversed_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("journal_entries.id"), nullable=True)
     reversal_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Manual journals own their reference pair; operational journals may
+    # legitimately repeat references (several receipts on one order).
+    __table_args__ = (
+        Index("uq_manual_journal_reference", "tenant_id", "reference_type", "reference_id",
+              unique=True, sqlite_where=text("reference_type = 'manual'"),
+              postgresql_where=text("reference_type = 'manual'")),
+    )
 
 
 class JournalLine(UUIDAuditMixin, Base):
     __tablename__ = "journal_lines"
     journal_entry_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("journal_entries.id"), index=True)
-    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
+    # PostgreSQL does not index FK columns automatically; every ledger report
+    # joins or filters on this column.
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"), index=True)
     debit: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
     credit: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
     __table_args__ = (

@@ -130,8 +130,8 @@ async def load_active_actor(
     user = await db.get(User, user_id, populate_existing=True)
     membership = await db.scalar(select(TenantMembership).where(
         TenantMembership.user_id == user_id, TenantMembership.tenant_id == tenant_id,
-        TenantMembership.active.is_(True)))
-    tenant = await db.get(Tenant, tenant_id)
+        TenantMembership.active.is_(True)).execution_options(populate_existing=True))
+    tenant = await db.get(Tenant, tenant_id, populate_existing=True)
     if not user or not user.active or not tenant or not membership:
         raise HTTPException(status_code=401, detail="inactive user or membership")
     platform_role = await trusted_platform_role(db, membership)

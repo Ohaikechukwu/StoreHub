@@ -114,7 +114,14 @@ async def create_expense(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[s
     db.add(expense)
     await db.flush()
     expense_account = await account(db, tenant_id, "5100", "Operating expenses", "expense")
-    cash = await account(db, tenant_id, *payment_accounts[payment_method], "asset")
+    tender_code, tender_name = payment_accounts[payment_method]
+    if tender_code == "1000":
+        # Plain cash stays manually postable: opening balances have no other
+        # posting path. Clearing tenders do not (M7 remediation).
+        cash = await account(db, tenant_id, tender_code, tender_name, "asset")
+    else:
+        cash = await account(db, tenant_id, tender_code, tender_name, "asset",
+                             is_system=True, allow_manual_posting=False)
     if not cash.active or not expense_account.active:
         raise ValueError("expense or payment account is inactive")
     total = Decimal(expense.amount) + Decimal(expense.tax_amount or 0)

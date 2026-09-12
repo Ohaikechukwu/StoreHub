@@ -131,8 +131,9 @@ DEFAULT_ROLE_PERMISSIONS = {
     "admin": set(PERMISSIONS),
     "inventory_manager": {"inventory.receive", "inventory.adjust", "inventory.read",
                            "purchasing.read", "purchasing.receive", "catalog.product.create"},
-    "accountant": {"accounting.read", "accounting.post", "audit.read", "payroll.read", "payroll.manage",
-                  "payroll.run", "payroll.approve", "payroll.post", "payroll.pay", "payroll.remit"},
+    "accountant": {"accounting.read", "accounting.post", "reports.read", "audit.read", "payroll.read",
+                  "payroll.manage", "payroll.run", "payroll.approve", "payroll.post", "payroll.pay",
+                  "payroll.remit"},
     "cashier": {
         "catalog.branch.read", "sales.create", "inventory.read", "cash_sessions.open",
         "cash_sessions.close",

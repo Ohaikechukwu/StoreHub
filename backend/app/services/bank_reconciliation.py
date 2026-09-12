@@ -14,6 +14,31 @@ from app.models.accounting import (
 from app.services.accounting_reports import effective_date
 
 
+async def validate_statement_continuity(db, tenant_id, account_id, statement_date,
+                                        opening_balance):
+    """A statement must start where the account's previous statement ended (M10).
+
+    Without this, a fabricated opening balance passes reconciliation as long
+    as its internal arithmetic ties. The first statement for an account is
+    accepted as-is and should tie to the book balance at review.
+    """
+    previous = await db.scalar(
+        select(BankStatement)
+        .where(
+            BankStatement.tenant_id == tenant_id,
+            BankStatement.account_id == account_id,
+            BankStatement.statement_date <= statement_date,
+        )
+        .order_by(BankStatement.statement_date.desc(), BankStatement.created_at.desc())
+        .limit(1)
+    )
+    if previous and Decimal(previous.closing_balance) != Decimal(opening_balance):
+        raise ValueError(
+            "opening balance must continue from the previous statement closing balance "
+            f"({previous.closing_balance})"
+        )
+
+
 async def locked_statement(db, tenant_id, statement_id):
     statement = await db.scalar(
         select(BankStatement).where(
@@ -71,6 +96,7 @@ async def auto_match(db, tenant_id, statement_id, user_id):
                 JournalEntry.tenant_id == tenant_id,
                 JournalEntry.posted.is_(True),
                 JournalEntry.approval_status == "approved",
+                JournalEntry.reversed_by_id.is_(None),
                 JournalLine.account_id == statement.account_id,
                 effective_date() <= statement.statement_date,
             )
@@ -115,6 +141,7 @@ async def confirm_match(db, tenant_id, statement_id, line_id, journal_id, user_i
             JournalEntry.tenant_id == tenant_id,
             JournalEntry.posted.is_(True),
             JournalEntry.approval_status == "approved",
+            JournalEntry.reversed_by_id.is_(None),
             effective_date() <= statement.statement_date,
         )
     )

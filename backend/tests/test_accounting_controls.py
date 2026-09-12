@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import models as _models  # noqa: F401
@@ -616,3 +616,102 @@ async def test_budget_income_variance_uses_credit_normal_sign(monkeypatch, ledge
     result = await routes.budget_variance(budget.id, SimpleNamespace(tenant_id=tenant.id), db)
     assert Decimal(result["lines"][0]["actual"]) == 80
     assert Decimal(result["lines"][0]["variance"]) == 20
+
+
+def test_accountant_role_can_read_financial_reports():
+    """H6 remediation: the default accountant holds reports.read alongside
+    accounting.read, so trial balance and financial statements are readable
+    by the finance role and not only by operations managers."""
+    from app.core.authorization import DEFAULT_ROLE_PERMISSIONS
+
+    assert "reports.read" in DEFAULT_ROLE_PERMISSIONS["accountant"]
+    assert "accounting.read" in DEFAULT_ROLE_PERMISSIONS["accountant"]
+    assert "accounting.post" in DEFAULT_ROLE_PERMISSIONS["accountant"]
+
+
+@pytest.mark.asyncio
+async def test_budget_approval_requires_the_approve_capability(monkeypatch, ledger):
+    """M9 remediation: budget approval is a distinct capability from drafting."""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.api import accounting as routes
+    from app.models.accounting import Budget, BudgetLine
+
+    db, tenant, _, accounts, *_ = ledger
+    budget = Budget(tenant_id=tenant.id, name="Draft budget",
+                    starts_on=date(2026, 1, 1), ends_on=date(2026, 12, 31))
+    db.add(budget)
+    await db.flush()
+    db.add(BudgetLine(budget_id=budget.id, account_id=accounts["5100"].id, amount=100))
+    await db.flush()
+    actor = SimpleNamespace(tenant_id=tenant.id, user_id=uuid.uuid4())
+    checked = []
+
+    async def authorize(_db, _actor, permission):
+        checked.append(permission)
+        if permission == "accounting.approve":
+            raise HTTPException(403, "not authorised")
+
+    monkeypatch.setattr(routes, "authorize", authorize)
+    with pytest.raises(HTTPException) as result:
+        await routes.approve_budget(budget.id, actor, db)
+    assert result.value.status_code == 403
+    assert checked == ["accounting.approve"]
+
+    async def allow(_db, _actor, _permission):
+        return None
+
+    monkeypatch.setattr(routes, "authorize", allow)
+    response = await routes.approve_budget(budget.id, actor, db)
+    assert response["status"] == "approved"
+
+
+@pytest.mark.asyncio
+async def test_accounts_can_be_deactivated_and_reactivated_but_not_control_accounts(
+    monkeypatch, ledger,
+):
+    """M11 remediation: a mistyped account can be retired from the workspace."""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.api import accounting as routes
+    from app.models.audit import AuditEvent
+
+    db, tenant, _, accounts, *_ = ledger
+    record = await create_account(
+        db, tenant.id, {"code": "6100", "name": "Typo account", "account_type": "expense"}
+    )
+    await db.flush()
+    actor = SimpleNamespace(tenant_id=tenant.id, user_id=uuid.uuid4())
+
+    async def authorize(_db, _actor, _permission):
+        return None
+
+    monkeypatch.setattr(routes, "authorize", authorize)
+    result = await routes.deactivate_account(record.id, actor, db)
+    assert result["active"] is False
+    with pytest.raises(HTTPException) as repeat:
+        await routes.deactivate_account(record.id, actor, db)
+    assert repeat.value.status_code == 409
+    reactivated = await routes.activate_account(record.id, actor, db)
+    assert reactivated["active"] is True
+    event = await db.scalar(select(AuditEvent).where(
+        AuditEvent.action == "account.deactivated", AuditEvent.entity_id == str(record.id)))
+    assert event is not None
+
+    with pytest.raises(HTTPException) as control:
+        await routes.deactivate_account(accounts["2000"].id, actor, db)
+    assert control.value.status_code == 400
+    with pytest.raises(HTTPException) as missing:
+        await routes.deactivate_account(uuid.uuid4(), actor, db)
+    assert missing.value.status_code == 404
+
+
+def test_journal_line_account_id_is_indexed():
+    """M12 remediation: the account join column carries an index."""
+    from app.models.accounting import JournalLine
+
+    assert JournalLine.__table__.columns["account_id"].index is True

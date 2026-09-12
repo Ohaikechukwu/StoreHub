@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import models as _models  # noqa: F401 - register every mapped table
 from app.api.auth import request_email_verification, request_password_reset
+from app.core.config import settings
 from app.models.base import Base
 from app.models.security import SecurityEmailDelivery, SecurityToken
 from app.models.user import User
@@ -17,6 +18,13 @@ from app.schemas.security import PasswordResetRequest
 from app.services.tenant_secret_crypto import decrypt_tenant_secret
 from app.services.communication_delivery import DeliveryResult
 from app.workers import communications
+
+
+@pytest.fixture(autouse=True)
+def recovery_urls(monkeypatch):
+    # Tests must not inherit a developer's configured production frontend.
+    monkeypatch.setattr(settings, "password_reset_url", "https://accounts.example.test/reset-password")
+    monkeypatch.setattr(settings, "email_verification_url", "https://accounts.example.test/verify-email")
 
 
 async def make_session():
@@ -46,7 +54,7 @@ async def test_password_reset_queues_an_encrypted_email_with_the_one_time_link()
         assert token is not None and delivery is not None
         assert token.token_hash not in delivery.payload_ciphertext
         assert "token=" not in delivery.payload_ciphertext
-        assert decrypt_tenant_secret(delivery.payload_ciphertext).startswith("http://localhost:3000/reset-password?token=")
+        assert decrypt_tenant_secret(delivery.payload_ciphertext).startswith("https://accounts.example.test/reset-password?token=")
     await engine.dispose()
 
 
@@ -76,7 +84,7 @@ async def test_email_verification_uses_the_same_encrypted_delivery_queue():
             SecurityEmailDelivery.user_id == user.id, SecurityEmailDelivery.purpose == "email_verification",
         ))
         assert delivery is not None
-        assert decrypt_tenant_secret(delivery.payload_ciphertext).startswith("http://localhost:3000/verify-email?token=")
+        assert decrypt_tenant_secret(delivery.payload_ciphertext).startswith("https://accounts.example.test/verify-email?token=")
     await engine.dispose()
 
 

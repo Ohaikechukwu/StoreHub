@@ -22,12 +22,14 @@ from app.models.clinical import (
 from app.models.hospital import Admission, LabOrder, NursingNote, RadiologyOrder
 from app.models.security import ClinicalAccessEvent
 from app.schemas.clinical import (
+    ClaimWriteOffCreate,
     DispenseCreate,
     EncounterCreate,
     InsuranceClaimCreate,
     InsuranceClaimStatusUpdate,
     InsuranceEligibilityUpdate,
     InvoicePayment,
+    InvoiceVoidCreate,
     PatientContactCreate,
     PatientCreate,
     PatientDocumentCreate,
@@ -47,6 +49,8 @@ from app.services.clinical import (
     pay_pharmacy_invoice,
     update_insurance_claim,
     update_prescription_status,
+    void_pharmacy_invoice,
+    write_off_claim,
 )
 from app.services.local_replication import (
     assert_local_branch_scope,
@@ -522,6 +526,23 @@ async def change_claim_status(claim_id: uuid.UUID, data: InsuranceClaimStatusUpd
             "remittance_reference": claim.remittance_reference}
 
 
+@router.post("/insurance/claims/{claim_id}/write-off")
+async def write_off_insurance_claim(claim_id: uuid.UUID, data: ClaimWriteOffCreate,
+                                    actor: CurrentActor = Depends(current_actor),
+                                    db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "pharmacy.insurance.manage")
+    try:
+        result = await write_off_claim(db, actor.tenant_id, claim_id,
+                                       data.model_dump(mode="json"), str(actor.user_id))
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    await db.commit()
+    claim = result["claim"]
+    return {"id": str(claim.id), "status": claim.status,
+            "written_off_amount": str(result["written_off_amount"]),
+            "total_written_off": str(result["total_written_off"])}
+
+
 @router.patch("/prescriptions/{prescription_id}")
 async def change_prescription_status(prescription_id: uuid.UUID, data: PrescriptionStatusUpdate,
                                      actor: CurrentActor = Depends(current_actor),
@@ -614,3 +635,17 @@ async def pay_invoice(invoice_id: uuid.UUID, data: InvoicePayment,
     await db.commit()
     return {"id": str(invoice.id), "paid_amount": str(invoice.paid_amount),
             "status": invoice.status, "payment_method": data.payment_method}
+
+
+@router.post("/pharmacy/invoices/{invoice_id}/void")
+async def void_invoice(invoice_id: uuid.UUID, data: InvoiceVoidCreate,
+                       actor: CurrentActor = Depends(current_actor),
+                       db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "pharmacy.billing.post")
+    try:
+        invoice = await void_pharmacy_invoice(db, actor.tenant_id, invoice_id,
+                                              data.reason, str(actor.user_id))
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    await db.commit()
+    return {"id": str(invoice.id), "status": invoice.status}

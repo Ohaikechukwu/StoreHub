@@ -11,6 +11,7 @@ from app.core.licensing import get_licensed_modules, membership_modules, normali
 from app.core.security import CurrentActor, current_actor, hash_password, require_platform_super_admin
 from app.db.session import get_db
 from app.models.audit import AuditEvent
+from app.services.audit_presentation import describe_audit_events
 from app.models.edge import StoreNode
 from app.services.store_node_readiness import offline_node_readiness
 from app.models.licensing import AdminSystemLicense, LicensePayment, LicensePlan, TenantModuleLicense
@@ -588,8 +589,9 @@ async def platform_audit(
 ):
     events = (await db.scalars(select(AuditEvent).order_by(
         AuditEvent.created_at.desc()).limit(1000))).all()
+    descriptions = await describe_audit_events(db, list(events))
     return [{"id": str(item.id), "tenant_id": str(item.tenant_id),
              "action": item.action, "entity_type": item.entity_type,
              "entity_id": item.entity_id, "actor_id": str(item.actor_id)
              if item.actor_id else None, "reason": item.reason,
-             "created_at": item.created_at.isoformat()} for item in events]
+             **descriptions[item.id]} for item in events]

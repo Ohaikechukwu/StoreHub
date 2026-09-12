@@ -33,7 +33,7 @@ def test_existing_database_upgrade_is_committed_and_repeatable(tmp_path, monkeyp
     config.set_main_option("script_location", str(root / "alembic"))
     try:
         for _ in range(2):
-            command.upgrade(config, "head")
+            command.upgrade(config, "0103_security_email_deliveries")
             with engine.connect() as connection:
                 assert (
                     connection.scalar(text("SELECT version_num FROM alembic_version"))

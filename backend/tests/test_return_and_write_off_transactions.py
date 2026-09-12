@@ -381,21 +381,21 @@ async def test_sale_tax_rate_must_match_an_approved_rate_when_configured():
         db.add(second_point)
         await db.flush()
 
-        # No approved rates configured: the declared rate is accepted as before.
+        # No approved rates configured: charging tax is refused outright, so a
+        # client cannot post an arbitrary VAT liability (M8 remediation).
         tax_session = CashSession(tenant_id=tenant.id, branch_id=branch.id,
                                   cash_point_id=second_point.id, operator_id=user.id,
                                   session_number=f"CS-{uuid.uuid4().hex[:12]}", opening_cash=0)
         db.add(tax_session)
         await db.flush()
-        legacy = await create_sale(db, tenant.id, {
-            "branch_id": str(branch.id), "cash_session_id": str(tax_session.id),
-            "sold_by_user_id": str(user.id),
-            "lines": [{"product_id": str(product.id), "quantity": "1", "unit_price": "10.00"}],
-            "payments": [{"method": "cash", "amount": "10.50"}],
-            "tax_rate": "5",
-        }, "test-device")
-        legacy_sale = await db.get(Sale, uuid.UUID(legacy["sale_id"]))
-        assert Decimal(legacy_sale.tax_rate) == Decimal("5")
+        with pytest.raises(ValueError, match="no approved tax rates are configured"):
+            await create_sale(db, tenant.id, {
+                "branch_id": str(branch.id), "cash_session_id": str(tax_session.id),
+                "sold_by_user_id": str(user.id),
+                "lines": [{"product_id": str(product.id), "quantity": "1", "unit_price": "10.00"}],
+                "payments": [{"method": "cash", "amount": "10.50"}],
+                "tax_rate": "5",
+            }, "test-device")
 
         # Once the tenant approves rates, only those rates may be used.
         db.add_all([

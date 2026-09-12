@@ -229,6 +229,15 @@ async def receive_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[st
         raise ValueError("manual receipts require a source reference and approval note")
     if receipt_type not in {"opening_balance", "adjustment", "donation"}:
         raise ValueError("unsupported manual receipt type")
+    # adjust_stock stores the reason verbatim as "{source_reference}: {reason}"
+    # on an inventory_receipt movement, so that exact row identifies a retry.
+    stored_reason = f"{source_reference}: {reason}"
+    if await db.scalar(select(StockMovement.id).where(
+        StockMovement.tenant_id == tenant_id, StockMovement.movement_type == receipt_type,
+        StockMovement.reference_type == "inventory_receipt",
+        StockMovement.reason == stored_reason,
+    ).limit(1)):
+        raise ValueError("a receipt with this source reference has already been posted")
     quantity = Decimal(str(payload.get("quantity") or 0))
     if quantity <= 0:
         raise ValueError("received quantity must be positive")
@@ -272,6 +281,125 @@ async def receive_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[st
     return {**result, "journal_entry_id": journal_id}
 
 
+async def receive_opening_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
+                                device_id: str) -> dict[str, Any]:
+    """Import opening stock in bulk, one durable movement per line.
+
+    Kept in the service layer so balances, batches, movements and the journal
+    share the locking and validation rules of every other stock mutation. The
+    import id links the journal to its movements in both directions through
+    the existing reference columns.
+    """
+    branch_id = uuid.UUID(str(payload["branch_id"]))
+    source_reference = str(payload.get("source_reference") or "").strip()
+    reason = str(payload.get("reason") or "").strip()
+    items = payload.get("items") or []
+    if len(source_reference) < 2 or len(reason) < 2:
+        raise ValueError("a bulk import requires a source reference and reason")
+    if not items:
+        raise ValueError("a bulk import requires at least one line")
+    if await db.scalar(select(Branch.id).where(
+        Branch.id == branch_id, Branch.tenant_id == tenant_id, Branch.active.is_(True)).limit(1)
+    ) is None:
+        raise ValueError("active branch not found")
+    stored_reason = f"{source_reference}: {reason}"
+    if await db.scalar(select(StockMovement.id).where(
+        StockMovement.tenant_id == tenant_id, StockMovement.movement_type == "bulk_opening_stock",
+        StockMovement.reason == stored_reason,
+    ).limit(1)):
+        raise ValueError("a bulk import with this source reference has already been posted")
+
+    stock_codes = {str(item["stock_code"]).strip().upper() for item in items}
+    products = (await db.scalars(select(Product).where(
+        Product.tenant_id == tenant_id, Product.sku.in_(stock_codes), Product.active.is_(True)))).all()
+    products_by_code = {product.sku: product for product in products}
+    unknown_codes = sorted(stock_codes - set(products_by_code))
+    if unknown_codes:
+        raise ValueError("unknown stock code: " + ", ".join(unknown_codes[:10]))
+
+    for position, item in enumerate(items, start=1):
+        expiry = _expiry_date(item.get("expiry_date"))
+        if expiry and expiry < date.today():
+            raise ValueError(f"row {position}: cannot receive already-expired stock")
+
+    product_ids = [product.id for product in products]
+    balances_by_product = {
+        balance.product_id: balance for balance in (await db.scalars(
+            select(StockBalance).where(
+                StockBalance.tenant_id == tenant_id, StockBalance.branch_id == branch_id,
+                StockBalance.product_id.in_(product_ids)).with_for_update())).all()
+    }
+    batches_by_key = {
+        (batch.product_id, batch.batch_number): batch for batch in (await db.scalars(
+            select(ProductBatch).where(
+                ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == branch_id,
+                ProductBatch.product_id.in_(product_ids)).with_for_update())).all()
+    }
+
+    import_id = uuid.uuid4()
+    movements: list[StockMovement] = []
+    total_quantity = Decimal("0")
+    amount = Decimal("0")
+    for item in items:
+        stock_code = str(item["stock_code"]).strip().upper()
+        product = products_by_code[stock_code]
+        quantity = Decimal(str(item["quantity"]))
+        unit_cost = money(item.get("unit_cost") or 0)
+        balance = balances_by_product.get(product.id)
+        if not balance:
+            balance = await _locked_balance(db, tenant_id, branch_id, product.id)
+            balances_by_product[product.id] = balance
+        balance.quantity = Decimal(balance.quantity or 0) + quantity
+        batch_number = (str(item["batch_number"]).strip() if item.get("batch_number") else None)
+        expiry = _expiry_date(item.get("expiry_date"))
+        if batch_number:
+            key = (product.id, batch_number)
+            batch = batches_by_key.get(key)
+            if not batch:
+                batch = ProductBatch(tenant_id=tenant_id, branch_id=branch_id,
+                                     product_id=product.id, batch_number=batch_number,
+                                     expiry_date=expiry, quantity=0, unit_cost=unit_cost)
+                db.add(batch)
+                batches_by_key[key] = batch
+            batch.quantity = Decimal(batch.quantity or 0) + quantity
+            batch.unit_cost = unit_cost
+            if expiry and not batch.expiry_date:
+                batch.expiry_date = expiry
+        movements.append(StockMovement(
+            tenant_id=tenant_id, branch_id=branch_id, product_id=product.id,
+            quantity=quantity, unit_cost=unit_cost, movement_type="bulk_opening_stock",
+            batch_number=batch_number, reference_type="bulk_opening_stock",
+            reference_id=import_id, reason=stored_reason,
+        ))
+        total_quantity += quantity
+        amount += money(quantity * unit_cost)
+    db.add_all(movements)
+    await db.flush()
+    journal_id = None
+    if amount > 0:
+        inventory = await account(db, tenant_id, "1200", "Inventory asset", "asset")
+        clearing = await account(db, tenant_id, "3100", "Opening inventory clearing", "equity")
+        journal = JournalEntry(tenant_id=tenant_id, reference_type="bulk_opening_stock",
+                               reference_id=import_id,
+                               description=f"Opening stock: {source_reference}")
+        db.add(journal)
+        await db.flush()
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                           debit=amount, credit=0))
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=clearing.id,
+                           debit=0, credit=amount))
+        journal_id = str(journal.id)
+    await audit(db, tenant_id, "stock.bulk_received", "stock_import", str(import_id), {
+        "branch_id": str(branch_id), "line_count": len(movements),
+        "total_quantity": str(total_quantity),
+        "source_reference": source_reference, "reason": reason,
+        "journal_entry_id": journal_id,
+        "stock_codes": sorted(stock_codes)[:20]}, device_id)
+    return {"received": len(movements), "branch_id": str(branch_id),
+            "total_quantity": str(total_quantity), "import_id": str(import_id),
+            "journal_entry_id": journal_id}
+
+
 async def write_off_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
                           user_id: uuid.UUID, device_id: str) -> dict[str, Any]:
     """Destroy expired/damaged/lost batch stock and post its financial cost."""
@@ -304,25 +432,30 @@ async def write_off_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[
         "movement_type": "inventory_write_off", "batch_number": batch_number,
         "reason": payload["reason"],
     }, device_id, "inventory_write_off", write_off.id)
-    expense = await account(db, tenant_id, "5300", "Expired and damaged stock expense", "expense")
-    inventory = await account(db, tenant_id, "1200", "Inventory asset", "asset")
-    journal = JournalEntry(tenant_id=tenant_id, reference_type="inventory_write_off",
-                           reference_id=write_off.id,
-                           description=f"{write_off.condition.title()} stock write-off: {product.name}")
-    db.add(journal)
-    await db.flush()
-    db.add(JournalLine(journal_entry_id=journal.id, account_id=expense.id,
-                       debit=write_off.amount, credit=0))
-    db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
-                       debit=0, credit=write_off.amount))
+    # A zero-cost batch has nothing to expense: a 0/0 journal would violate the
+    # one-sided journal-line constraint, so only post when value moved.
+    journal_id = None
+    if write_off.amount > 0:
+        expense = await account(db, tenant_id, "5300", "Inventory adjustments", "expense")
+        inventory = await account(db, tenant_id, "1200", "Inventory asset", "asset")
+        journal = JournalEntry(tenant_id=tenant_id, reference_type="inventory_write_off",
+                               reference_id=write_off.id,
+                               description=f"{write_off.condition.title()} stock write-off: {product.name}")
+        db.add(journal)
+        await db.flush()
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=expense.id,
+                           debit=write_off.amount, credit=0))
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                           debit=0, credit=write_off.amount))
+        journal_id = str(journal.id)
     await audit(db, tenant_id, "inventory.written_off", "inventory_write_off", str(write_off.id), {
         "product_id": str(product_id), "stock_code": product.sku, "batch_number": batch_number,
         "quantity": str(quantity), "unit_cost": str(write_off.unit_cost),
         "amount": str(write_off.amount), "condition": write_off.condition,
-        "reason": write_off.reason, "journal_entry_id": str(journal.id),
+        "reason": write_off.reason, "journal_entry_id": journal_id,
     }, device_id)
     return {"write_off_id": str(write_off.id), "quantity": str(quantity),
-            "amount": str(write_off.amount), "journal_entry_id": str(journal.id)}
+            "amount": str(write_off.amount), "journal_entry_id": journal_id}
 
 
 async def transfer_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
@@ -415,13 +548,18 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
     count = StockCount(tenant_id=tenant_id, branch_id=branch_id, notes=payload.get("notes"))
     db.add(count)
     await db.flush()
-    variance_cost = Decimal("0")
+    # Shortage and surplus are tracked separately: a count that contains both
+    # must leave a ledger trace of both directions, not just their net.
+    shortage_cost = Decimal("0")
+    surplus_cost = Decimal("0")
     for line in lines:
         product_id = uuid.UUID(str(line["product_id"]))
         counted = Decimal(str(line["counted_quantity"]))
         if counted < 0:
             raise ValueError("counted quantity cannot be negative")
-        balance = await get_balance(db, tenant_id, branch_id, product_id)
+        # Locked expected read: a concurrent sale between the read and the
+        # adjustment would otherwise record a variance against a stale shelf.
+        balance = await _locked_balance(db, tenant_id, branch_id, product_id)
         expected = Decimal(balance.quantity if balance else 0)
         variance = counted - expected
         if variance:
@@ -438,7 +576,7 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
                     include_expired=True,
                 )
                 for allocation in allocations:
-                    variance_cost -= Decimal(allocation["quantity"]) * Decimal(allocation["unit_cost"] or 0)
+                    shortage_cost += money(Decimal(allocation["quantity"]) * Decimal(allocation["unit_cost"] or 0))
                     await adjust_stock(db, tenant_id, {
                         "branch_id": str(branch_id), "product_id": str(product_id),
                         "quantity": str(-Decimal(allocation["quantity"])),
@@ -450,8 +588,7 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
                 # A surplus without a counted batch is intentionally marked
                 # unbatched; receiving it into a fabricated batch would make
                 # a later traceability investigation less reliable.
-                surplus_cost = variance * Decimal(product.cost_price or 0)
-                variance_cost += surplus_cost
+                surplus_cost += money(variance * Decimal(product.cost_price or 0))
                 await adjust_stock(db, tenant_id, {
                     "branch_id": str(branch_id), "product_id": str(product_id),
                     "quantity": str(variance), "movement_type": "stock_count",
@@ -463,29 +600,36 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
     # Count variances move asset value, so they must hit the ledger like every
     # other stock mutation: shortage expenses the inventory, surplus credits
     # it. Without this, the trial balance silently diverges from the shelf.
-    variance_cost = money(variance_cost)
-    if variance_cost:
-        shrinkage = await account(db, tenant_id, "5300", "Expired and damaged stock expense", "expense")
+    shortage_cost = money(shortage_cost)
+    surplus_cost = money(surplus_cost)
+    journal_id = None
+    if shortage_cost > 0 or surplus_cost > 0:
+        adjustments = await account(db, tenant_id, "5300", "Inventory adjustments", "expense")
         inventory = await account(db, tenant_id, "1200", "Inventory asset", "asset")
         journal = JournalEntry(tenant_id=tenant_id, reference_type="stock_count",
                                reference_id=count.id,
                                description=f"Stock count variance: {count.notes or 'count'}")
         db.add(journal)
         await db.flush()
-        if variance_cost > 0:
-            # Net surplus: inventory value increased.
+        if shortage_cost > 0:
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=adjustments.id,
+                               debit=shortage_cost, credit=0))
             db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
-                               debit=variance_cost, credit=0))
-            db.add(JournalLine(journal_entry_id=journal.id, account_id=shrinkage.id,
-                               debit=0, credit=variance_cost))
-        else:
-            db.add(JournalLine(journal_entry_id=journal.id, account_id=shrinkage.id,
-                               debit=-variance_cost, credit=0))
+                               debit=0, credit=shortage_cost))
+        if surplus_cost > 0:
             db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
-                               debit=0, credit=-variance_cost))
+                               debit=surplus_cost, credit=0))
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=adjustments.id,
+                               debit=0, credit=surplus_cost))
+        journal_id = str(journal.id)
+    # Net convention preserved from the historical field: negative means the
+    # shelf lost value (shortage), positive means it gained (surplus).
+    variance_cost = surplus_cost - shortage_cost
     await audit(db, tenant_id, "stock.count_posted", "stock_count", str(count.id), {
         "branch_id": str(branch_id), "line_count": len(lines),
-        "variance_cost": str(variance_cost), "journal_entry_id": str(journal.id) if variance_cost else None,
+        "variance_cost": str(variance_cost), "shortage_cost": str(shortage_cost),
+        "surplus_cost": str(surplus_cost), "journal_entry_id": journal_id,
     }, device_id)
     return {"stock_count_id": str(count.id), "status": count.status,
-            "variance_cost": str(variance_cost)}
+            "variance_cost": str(variance_cost), "shortage_cost": str(shortage_cost),
+            "surplus_cost": str(surplus_cost)}

@@ -23,6 +23,7 @@ from app.schemas.payroll import (
     EmployeeCompensationCreate,
     EmployeeLoanCreate,
     EmployeeLoanIssue,
+    JournalReversalCreate,
     NigerianPayrollPolicyCreate,
     PayrollPaymentCreate,
     PayrollRemittancePaymentCreate,
@@ -38,6 +39,7 @@ from app.services.payroll import (
     pay_payroll_remittance,
     pay_payroll_run,
     post_payroll_run,
+    reverse_payroll_run,
     serialize_compensation,
     serialize_loan,
     serialize_policy,
@@ -223,6 +225,18 @@ async def pay_run(run_id: uuid.UUID, data: PayrollPaymentCreate,
         raise _error(error) from error
     await audit(db, actor.tenant_id, "payroll.run_paid", "payroll_run", str(run.id),
                 {"run_number": run.run_number, "journal_entry_id": str(run.payment_journal_entry_id)}, str(actor.user_id))
+    await db.commit()
+    return serialize_run(run)
+
+
+@router.post("/runs/{run_id}/reverse")
+async def reverse_run(run_id: uuid.UUID, data: JournalReversalCreate,
+                      actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "payroll.post")
+    try:
+        run = await reverse_payroll_run(db, actor.tenant_id, run_id, data.reason, actor.user_id)
+    except ValueError as error:
+        raise _error(error) from error
     await db.commit()
     return serialize_run(run)
 

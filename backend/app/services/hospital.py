@@ -436,7 +436,7 @@ async def cancel_appointment_billing(db: AsyncSession, tenant_id: uuid.UUID, *,
     if original and not original.reversed_by_id:
         reversal = JournalEntry(
             tenant_id=tenant_id, reference_type="clinical_invoice_void", reference_id=invoice.id,
-            description=f"Void consultation invoice: {invoice.description}", entry_date=date.today(),
+            description=f"Void consultation invoice: {invoice.description}",
             posted=True, posted_at=now, approval_status="approved", created_by_user_id=actor_id,
             approved_by=actor_id, reversal_of_id=original.id, reversal_reason=reason,
         )
@@ -1084,7 +1084,11 @@ async def credit_patient_wallet(db: AsyncSession, tenant_id: uuid.UUID, *, patie
     db.add(transaction)
     await db.flush()
     cash = await account(db, tenant_id, "1000", "Cash", "asset")
-    liability = await account(db, tenant_id, "2300", "Patient wallet liability", "liability")
+    # 2310 keeps prepaid wallet balances separate from 2300 net salary payable
+    # (M4 remediation): the two liabilities must never commingle in one
+    # control account.
+    liability = await account(db, tenant_id, "2310", "Patient wallet liability", "liability",
+                              is_system=True, allow_manual_posting=False)
     journal = JournalEntry(tenant_id=tenant_id, reference_type="patient_wallet_credit",
                            reference_id=transaction.id, description=f"Patient wallet credit: {description}")
     db.add(journal)
@@ -1096,6 +1100,64 @@ async def credit_patient_wallet(db: AsyncSession, tenant_id: uuid.UUID, *, patie
         "transaction_id": str(transaction.id),
     }, device_id)
     return wallet
+
+
+async def void_clinical_invoice(db: AsyncSession, tenant_id: uuid.UUID, invoice_id: uuid.UUID,
+                                reason: str, device_id: str) -> ClinicalInvoice:
+    """Void an unpaid clinical invoice with a mirrored reversal journal (M6).
+
+    Lab, radiology, and generic invoices share this path. Paid or partially
+    paid invoices cannot be voided here: money has already moved, so the
+    correction belongs to the payment workflow or a reviewed journal.
+    """
+    invoice = await db.scalar(select(ClinicalInvoice).where(
+        ClinicalInvoice.id == invoice_id, ClinicalInvoice.tenant_id == tenant_id).with_for_update())
+    if not invoice or invoice.status == "voided":
+        raise ValueError("clinical invoice not found")
+    if Decimal(invoice.paid_amount or 0) > 0:
+        raise ValueError("a paid or partially paid invoice cannot be voided; "
+                         "refund it through the payment workflow")
+    if not reason or not reason.strip():
+        raise ValueError("a reason is required to void an invoice")
+    ledger = await db.scalar(select(Receivable).where(
+        Receivable.tenant_id == tenant_id, Receivable.source_type == "clinical_invoice",
+        Receivable.source_id == invoice.id).with_for_update())
+    original = None
+    if ledger and ledger.source_journal_entry_id:
+        original = await db.scalar(select(JournalEntry).where(
+            JournalEntry.id == ledger.source_journal_entry_id,
+            JournalEntry.tenant_id == tenant_id).with_for_update())
+    if not original:
+        original = await db.scalar(select(JournalEntry).where(
+            JournalEntry.tenant_id == tenant_id, JournalEntry.reference_type == "clinical_invoice",
+            JournalEntry.reference_id == invoice.id).with_for_update())
+    if not original:
+        raise ValueError("the recognition journal for this invoice is missing")
+    if original.reversed_by_id:
+        raise ValueError("this invoice has already been voided")
+    lines = (await db.scalars(select(JournalLine).where(
+        JournalLine.journal_entry_id == original.id))).all()
+    if not lines:
+        raise ValueError("the recognition journal has no lines to reverse")
+    reversal = JournalEntry(tenant_id=tenant_id, reference_type="clinical_invoice_void",
+                            reference_id=invoice.id,
+                            description=f"Void invoice: {invoice.description}"[:240],
+                            posted=True, posted_at=datetime.now(timezone.utc),
+                            approval_status="approved", reversal_of_id=original.id,
+                            reversal_reason=reason.strip())
+    db.add(reversal)
+    await db.flush()
+    for line in lines:
+        db.add(JournalLine(journal_entry_id=reversal.id, account_id=line.account_id,
+                           debit=line.credit, credit=line.debit))
+    original.reversed_by_id = reversal.id
+    original.reversal_reason = reason.strip()
+    invoice.status = "voided"
+    if ledger:
+        ledger.status = "voided"
+    await audit(db, tenant_id, "clinical_invoice.voided", "clinical_invoice", str(invoice.id),
+                {"reversal_journal_id": str(reversal.id)}, device_id, reason=reason.strip())
+    return invoice
 
 
 async def pay_clinical_invoice_from_wallet(db: AsyncSession, tenant_id: uuid.UUID, *,
@@ -1125,7 +1187,7 @@ async def pay_clinical_invoice_from_wallet(db: AsyncSession, tenant_id: uuid.UUI
     # patient's receivable, while preserving the standard release workflow.
     paid = await pay_clinical_invoice(
         db, tenant_id, invoice.id, amount, device_id,
-        receipt_account_code="2300", receipt_account_name="Patient wallet liability",
+        receipt_account_code="2310", receipt_account_name="Patient wallet liability",
         receipt_account_type="liability",
     )
     wallet.balance -= amount
@@ -1157,7 +1219,8 @@ async def refund_patient_wallet(db: AsyncSession, tenant_id: uuid.UUID, *, patie
         amount=-amount, balance_after=wallet.balance, transaction_type="refund", description=reason,
         created_by_user_id=user_id)
     db.add(transaction); await db.flush()
-    liability = await account(db, tenant_id, "2300", "Patient wallet liability", "liability")
+    liability = await account(db, tenant_id, "2310", "Patient wallet liability", "liability",
+                              is_system=True, allow_manual_posting=False)
     cash = await account(db, tenant_id, "1000", "Cash", "asset")
     journal = JournalEntry(tenant_id=tenant_id, reference_type="patient_wallet_refund", reference_id=transaction.id,
                            description=f"Patient wallet refund: {reason}")

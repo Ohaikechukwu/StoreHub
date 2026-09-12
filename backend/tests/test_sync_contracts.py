@@ -1,5 +1,4 @@
 import uuid
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -10,20 +9,17 @@ from app.services.sync import decode_cursor, encode_cursor
 
 def test_sync_cursor_round_trips_event_position():
     event = SimpleNamespace(
-        id=uuid.uuid4(),
-        created_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        tenant_id=uuid.uuid4(), delivery_sequence=42,
     )
     cursor = encode_cursor(event)
-    created_at, event_id = decode_cursor(cursor)
-    assert created_at == event.created_at
-    assert event_id == event.id
+    tenant_id, sequence = decode_cursor(cursor)
+    assert tenant_id == event.tenant_id
+    assert sequence == 42
 
 
 def test_legacy_timestamp_cursor_remains_supported():
     timestamp = "2026-01-02T03:04:05+00:00"
-    created_at, event_id = decode_cursor(timestamp)
-    assert created_at.isoformat() == timestamp
-    assert event_id is None
+    assert decode_cursor(timestamp) == (None, 0)
 
 
 def test_sync_device_and_conflict_contracts():
@@ -38,3 +34,9 @@ def test_sync_device_and_conflict_contracts():
 def test_conflict_resolution_cannot_force_a_stale_command():
     with pytest.raises(ValueError):
         ConflictResolution(resolution="force")
+
+
+@pytest.mark.parametrize("value", ["bad cursor", "e30=", "W10=", "bnVsbA=="])
+def test_malformed_cursor_is_rejected(value):
+    with pytest.raises(ValueError, match="invalid sync cursor"):
+        decode_cursor(value)

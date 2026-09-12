@@ -113,3 +113,59 @@ async def test_matching_count_posts_no_journal():
             JournalEntry.reference_type == "stock_count"))
         assert journal is None
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_offsetting_shortage_and_surplus_post_both_directions():
+    """A net-zero count must still leave a ledger trace of each direction."""
+    engine, sessions = await make_session()
+    async with sessions() as db:
+        tenant = Tenant(name="Mixed Tenant", slug=f"mixed-{uuid.uuid4().hex[:8]}")
+        db.add(tenant)
+        await db.flush()
+        await create_default_roles(db, tenant.id)
+        branch = Branch(tenant_id=tenant.id, name="Main", code="MAIN")
+        short_product = Product(tenant_id=tenant.id, sku="SKU-M1", name="Shrinking item",
+                                selling_price=Decimal("9.00"), cost_price=Decimal("4.00"),
+                                pos_enabled=True)
+        found_product = Product(tenant_id=tenant.id, sku="SKU-M2", name="Found item",
+                                selling_price=Decimal("9.00"), cost_price=Decimal("4.00"),
+                                pos_enabled=True)
+        db.add_all([branch, short_product, found_product])
+        await db.flush()
+        await adjust_stock(db, tenant.id, {
+            "branch_id": str(branch.id), "product_id": str(short_product.id),
+            "quantity": "10", "movement_type": "receive", "batch_number": "B-1",
+            "unit_cost": "4.00",
+        }, "test-device")
+
+        result = await post_stock_count(db, tenant.id, {
+            "branch_id": str(branch.id), "notes": "Offsetting count",
+            "lines": [
+                {"product_id": str(short_product.id), "counted_quantity": "8"},
+                {"product_id": str(found_product.id), "counted_quantity": "3"},
+            ],
+        }, "test-device")
+        await db.commit()
+
+        assert Decimal(result["shortage_cost"]) == Decimal("8.00")
+        assert Decimal(result["surplus_cost"]) == Decimal("12.00")
+        assert Decimal(result["variance_cost"]) == Decimal("4.00")
+        journal = await db.scalar(select(JournalEntry).where(
+            JournalEntry.reference_type == "stock_count",
+            JournalEntry.reference_id == uuid.UUID(result["stock_count_id"])))
+        lines = (await db.scalars(select(JournalLine).where(
+            JournalLine.journal_entry_id == journal.id))).all()
+        adjustments = await db.scalar(select(Account).where(
+            Account.tenant_id == tenant.id, Account.code == "5300"))
+        inventory = await db.scalar(select(Account).where(
+            Account.tenant_id == tenant.id, Account.code == "1200"))
+        by_account = {(line.account_id, line.debit > 0): line for line in lines}
+        assert len(lines) == 4
+        assert by_account[(adjustments.id, True)].debit == Decimal("8.00")
+        assert by_account[(inventory.id, True)].debit == Decimal("12.00")
+        assert by_account[(inventory.id, False)].credit == Decimal("8.00")
+        assert by_account[(adjustments.id, False)].credit == Decimal("12.00")
+        assert sum((line.debit for line in lines), Decimal(0)) == \
+            sum((line.credit for line in lines), Decimal(0))
+    await engine.dispose()

@@ -22,7 +22,7 @@ from app.models.clinical import Encounter, Patient, PatientContact, PatientDocum
 from app.models.organization import Branch, Employee, Tenant, TenantSettings
 from app.models.user import TenantMembership, User
 from app.models.hospital import Appointment, Admission, Bed, ClinicalInvoice, ClinicalPaymentAttempt, ConsultationFeePolicy, ConsultationNote, DiagnosticTest, EmergencyVisit, InternalConversation, InternalConversationParticipant, InternalMessage, InternalNotification, LabOrder, LabQualityControl, LabSpecimen, MedicationAdministration, MaternityRecord, NewbornRecord, NursingNote, PatientAllergy, PatientArrival, PatientCommunication, PatientPortalDependentAccess, PatientPortalSubmission, PatientProblem, PatientRefillRequest, PatientTelemedicineVisit, PatientWellnessGoal, PatientWallet, PatientWalletTransaction, PaymentWebhookReceipt, ProviderSchedule, RadiologyOrder, Referral, ServiceAuthorization, TheatreBooking, TreatmentPlan, VitalSign, Ward
-from app.schemas.clinical import InvoicePayment
+from app.schemas.clinical import InvoicePayment, InvoiceVoidCreate
 from app.schemas.hospital import (
     AdmissionCreate,
     AppointmentCreate,
@@ -110,6 +110,7 @@ from app.services.hospital import (
     create_ward,
     discharge_patient,
     pay_clinical_invoice,
+    void_clinical_invoice,
     report_radiology,
     record_vitals,
     review_lab_result,
@@ -608,9 +609,16 @@ async def create_medication_administration(data: MedicationAdministrationCreate,
 
 
 @router.get("/medications/administrations")
-async def list_medication_administrations(actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_medication_administrations(purpose: str = Query(min_length=2, max_length=240, pattern=r"\S"),
+                                         actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.nursing.document")
-    rows = (await db.execute(select(MedicationAdministration, Patient).join(Patient, Patient.id == MedicationAdministration.patient_id).where(MedicationAdministration.tenant_id == actor.tenant_id).order_by(MedicationAdministration.scheduled_at.desc()).limit(200))).all()
+    rows = (await db.execute(select(MedicationAdministration, Patient).join(Patient, Patient.id == MedicationAdministration.patient_id).where(MedicationAdministration.tenant_id == actor.tenant_id, Patient.tenant_id == actor.tenant_id).order_by(MedicationAdministration.scheduled_at.desc()).limit(200))).all()
+    for patient_id in {patient.id for _, patient in rows}:
+        await record_clinical_access(
+            db, actor.tenant_id, patient_id, actor.user_id, "medication_administration.read", purpose.strip(),
+            fields=("patient_name", "medication_name", "dose", "scheduled_at", "status", "notes"),
+        )
+    await db.commit()
     return [{"id": str(row.id), "patient_name": patient.full_name, "medication_name": row.medication_name, "dose": row.dose, "scheduled_at": row.scheduled_at.isoformat(), "status": row.status, "notes": row.notes} for row, patient in rows]
 
 
@@ -637,9 +645,16 @@ async def create_patient_referral(data: ReferralCreate, actor: CurrentActor = De
 
 
 @router.get("/clinical/referrals")
-async def list_referrals(actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
+async def list_referrals(purpose: str = Query(min_length=2, max_length=240, pattern=r"\S"),
+                         actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "hospital.encounters.read")
-    rows = (await db.execute(select(Referral, Patient).join(Patient, Patient.id == Referral.patient_id).where(Referral.tenant_id == actor.tenant_id).order_by(Referral.created_at.desc()))).all()
+    rows = (await db.execute(select(Referral, Patient).join(Patient, Patient.id == Referral.patient_id).where(Referral.tenant_id == actor.tenant_id, Patient.tenant_id == actor.tenant_id).order_by(Referral.created_at.desc()))).all()
+    for patient_id in {patient.id for _, patient in rows}:
+        await record_clinical_access(
+            db, actor.tenant_id, patient_id, actor.user_id, "referral.read", purpose.strip(),
+            fields=("patient_name", "referred_to", "reason", "urgency", "status", "notes"),
+        )
+    await db.commit()
     return [{"id": str(row.id), "patient_id": str(patient.id), "patient_name": patient.full_name, "referred_to": row.referred_to, "reason": row.reason, "urgency": row.urgency, "status": row.status, "notes": row.notes} for row, patient in rows]
 
 
@@ -2867,6 +2882,20 @@ async def invoice(data: ClinicalInvoiceCreate, actor: CurrentActor = Depends(cur
     await db.commit()
     return {"id": str(record.id), "patient_id": str(record.patient_id),
             "amount": str(record.amount), "status": record.status}
+
+
+@router.post("/billing/invoices/{invoice_id}/void")
+async def void_billing_invoice(invoice_id: uuid.UUID, data: InvoiceVoidCreate,
+                               actor: CurrentActor = Depends(current_actor),
+                               db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "hospital.billing.post")
+    try:
+        record = await void_clinical_invoice(db, actor.tenant_id, invoice_id,
+                                             data.reason, str(actor.user_id))
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    await db.commit()
+    return {"id": str(record.id), "status": record.status}
 
 
 @router.get("/billing/invoices")

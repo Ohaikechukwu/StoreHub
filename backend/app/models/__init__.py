@@ -105,7 +105,7 @@ from app.models.security import AuthEvent, AuthSession, ClinicalAccessEvent, Sec
 from app.models.store import (Customer, CustomerFollowUp, CustomerLoyaltyAccount,
                               CustomerNote, Expense, LoyaltyProgram,
                               LoyaltyTransaction, TaxRate)
-from app.models.sync import SyncCommand, SyncConflict, SyncDevice, SyncOutbox
+from app.models.sync import SyncCommand, SyncConflict, SyncDevice, SyncOutbox, SyncOutboxPosition
 from app.models.edge import (EdgeReplicationCheckpoint, EdgeReplicationInbox,
                              EdgeReplicationOutbox, LocalReplicationOutbox,
                              LocalReplicationState, StoreNode, StoreNodeBackup,
@@ -132,3 +132,5 @@ __all__.extend(["StoreNode", "StoreNodeBackup", "EdgeReplicationInbox",
 
 # Register shared fiscal-date controls after model/table registration.
 from app.models import accounting_controls as _accounting_controls  # noqa: E402,F401
+
+__all__.append("SyncOutboxPosition")

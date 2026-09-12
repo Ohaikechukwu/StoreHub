@@ -117,6 +117,15 @@ class InsuranceEligibilityUpdate(BaseModel):
     authorization_number: str | None = None
 
 
+class ClaimWriteOffCreate(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+    reason: str = Field(min_length=2, max_length=240)
+
+
+class InvoiceVoidCreate(BaseModel):
+    reason: str = Field(min_length=2, max_length=240)
+
+
 class PrescriptionStatusUpdate(BaseModel):
     status: Literal["active", "cancelled"]
     reason: str = Field(min_length=2, max_length=240)

@@ -518,8 +518,10 @@ async def approve_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_i
 
 async def receive_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID,
                                  payload: dict[str, Any], device_id: str):
+    # The order row lock serializes concurrent receipts, so the outstanding
+    # quantity check below cannot be defeated by two simultaneous requests.
     order = await db.scalar(select(PurchaseOrder).where(
-        PurchaseOrder.id == order_id, PurchaseOrder.tenant_id == tenant_id))
+        PurchaseOrder.id == order_id, PurchaseOrder.tenant_id == tenant_id).with_for_update())
     if not order or order.status not in {"approved", "partially_received"}:
         raise ValueError("purchase order is not available for receiving")
     supplier = await db.scalar(select(Supplier).where(
@@ -576,7 +578,9 @@ async def receive_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_i
                     changed_by_user_id=None,
                 ))
         line.received_quantity += quantity
-        received_total += quantity * line.unit_cost
+        # Quantize per line so the journal and payable carry exact 2-dp values
+        # in every dialect instead of relying on database column rounding.
+        received_total += money(quantity * line.unit_cost)
     if received_total <= 0:
         raise ValueError("a receipt requires at least one positive line")
     order.status = "received" if all(line.received_quantity >= line.ordered_quantity

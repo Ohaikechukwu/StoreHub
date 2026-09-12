@@ -24,7 +24,7 @@ from app.services.accounting_reports import (
     financial_statements,
     trial_balance,
 )
-from app.services.common import account, money
+from app.services.common import account, money, tenant_today
 
 PROTECTED_CODES = {"1100", "1200", "2000", "2100", "2110", "2120", "2130", "2205"}
 
@@ -109,7 +109,8 @@ async def post_journal(
         raise ValueError("journal contains an inactive account")
     if any(not item.allow_manual_posting or item.code in PROTECTED_CODES for item in accounts):
         raise ValueError("manual journals cannot post directly to a protected system account")
-    entry_date = payload.get("entry_date") or date.today()
+    # Default to the company-local business date, not the server's (L1).
+    entry_date = payload.get("entry_date") or await tenant_today(db, tenant_id)
     if isinstance(entry_date, str):
         entry_date = date.fromisoformat(entry_date)
     period_id = payload.get("period_id")
@@ -315,7 +316,7 @@ async def reverse_journal(
         raise ValueError("a reversal reason is required")
     if entry.reversed_by_id or entry.reversal_of_id:
         raise ValueError("journal is already reversed or is itself a reversal")
-    reversal_date = reversal_date or date.today()
+    reversal_date = reversal_date or await tenant_today(db, tenant_id)
     if reversal_date < (entry.entry_date or entry.created_at.date()):
         raise ValueError("reversal date cannot precede the original journal")
     period = await _open_period_for(db, tenant_id, reversal_date)
@@ -424,6 +425,7 @@ async def _create_document(db, tenant_id, payload, user_id, payable):
         posted=True,
         approval_status="approved",
         created_by_user_id=user_id,
+        approved_by=user_id,
     )
     db.add(journal)
     await db.flush()

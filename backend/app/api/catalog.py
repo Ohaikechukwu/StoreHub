@@ -502,6 +502,17 @@ async def import_products(data: ProductImport, db: AsyncSession = Depends(get_db
     return {"created": created, "skipped": skipped}
 
 
+def product_audit_snapshot(product: Product) -> dict:
+    return {
+        "stock_code": product.sku, "name": product.name,
+        "active": product.active, "service_area": product.service_area,
+        "category": product.category, "generic_name": product.generic_name,
+        "strength": product.strength, "dosage_form": product.dosage_form,
+        "unit": product.unit, "controlled": product.controlled,
+        "selling_price": str(product.selling_price), "cost_price": str(product.cost_price),
+    }
+
+
 @router.put("/products/{product_id}")
 async def update_product(product_id: uuid.UUID, data: ProductUpdate,
                          actor: CurrentActor = Depends(current_actor),
@@ -513,6 +524,7 @@ async def update_product(product_id: uuid.UUID, data: ProductUpdate,
         Product.id == product_id, Product.tenant_id == actor.tenant_id))
     if not product:
         raise HTTPException(404, "product not found")
+    before = product_audit_snapshot(product)
     values = data.model_dump(exclude={"tenant_id", "price_change_reason"}, exclude_unset=True)
     if values.get("barcode") and await db.scalar(select(Product.id).where(
         Product.tenant_id == actor.tenant_id, Product.barcode == values["barcode"], Product.id != product_id)):
@@ -539,7 +551,8 @@ async def update_product(product_id: uuid.UUID, data: ProductUpdate,
             changed_by_user_id=actor.user_id,
         ))
     await audit(db, actor.tenant_id, "product.updated", "product", str(product.id),
-                {"stock_code": product.sku, "name": product.name}, str(actor.user_id))
+                product_audit_snapshot(product), str(actor.user_id), before=before,
+                reason=data.price_change_reason)
     await db.commit()
     return {"id": str(product.id), "stock_code": product.sku, "name": product.name,
             "active": product.active}

@@ -20,7 +20,8 @@ from app.models.payroll import (
     PayrollRun,
     PayrollRunLine,
 )
-from app.services.common import account, money
+from app.services.audit import audit
+from app.services.common import account, money, tenant_today
 
 
 SYSTEM_ACCOUNTS = {
@@ -421,6 +422,77 @@ async def pay_payroll_run(db: AsyncSession, tenant_id: uuid.UUID, run_id: uuid.U
     return run
 
 
+async def reverse_payroll_run(db: AsyncSession, tenant_id: uuid.UUID, run_id: uuid.UUID,
+                              reason: str, user_id: uuid.UUID) -> PayrollRun:
+    """Reverse a posted, not-yet-paid payroll run (M5 remediation).
+
+    The mirrored journal posts into the open period covering today, the
+    original journal keeps its reversal linkage, deducted loan installments
+    return to ``due``, and unpaid statutory remittances are cancelled. A run
+    whose salaries were already disbursed cannot be reversed here: refund the
+    payment through a reviewed manual journal.
+    """
+    run = await db.scalar(select(PayrollRun).where(
+        PayrollRun.id == run_id, PayrollRun.tenant_id == tenant_id).with_for_update())
+    if not run or run.status != "posted":
+        raise ValueError("only a posted, unpaid payroll run can be reversed")
+    if not reason or not reason.strip():
+        raise ValueError("a reversal reason is required")
+    original = await db.scalar(select(JournalEntry).where(
+        JournalEntry.id == run.journal_entry_id, JournalEntry.tenant_id == tenant_id).with_for_update())
+    if not original or original.reversed_by_id:
+        raise ValueError("the payroll journal is missing or already reversed")
+    lines = (await db.scalars(select(JournalLine).where(
+        JournalLine.journal_entry_id == original.id))).all()
+    if not lines:
+        raise ValueError("payroll journal has no lines to reverse")
+
+    # Validate loan installments before mutating anything: an installment that
+    # already changed state after this run must be reviewed, not overwritten.
+    run_line_ids = (await db.scalars(select(PayrollRunLine.id).where(
+        PayrollRunLine.payroll_run_id == run.id))).all()
+    installments = (await db.scalars(select(EmployeeLoanInstallment).where(
+        EmployeeLoanInstallment.payroll_run_line_id.in_(run_line_ids)).with_for_update()
+    )).all() if run_line_ids else []
+    for installment in installments:
+        if installment.status != "paid":
+            raise ValueError("an employee loan installment deducted by this run already changed state")
+    remittances = (await db.scalars(select(PayrollRemittance).where(
+        PayrollRemittance.payroll_run_id == run.id).with_for_update())).all()
+    if any(remittance.status == "paid" for remittance in remittances):
+        raise ValueError("a statutory remittance for this run has already been paid")
+
+    reversal = await _new_journal(
+        db, tenant_id, reference_type="payroll_run_reversal", reference_id=run.id,
+        description=f"Reversal of {run.run_number}: {reason.strip()[:200]}",
+        entry_date=await tenant_today(db, tenant_id), created_by_user_id=user_id,
+    )
+    reversal.reversal_of_id = original.id
+    reversal.reversal_reason = reason.strip()
+    for line in lines:
+        db.add(JournalLine(journal_entry_id=reversal.id, account_id=line.account_id,
+                           debit=line.credit, credit=line.debit))
+    original.reversed_by_id = reversal.id
+    original.reversal_reason = reason.strip()
+    for installment in installments:
+        installment.status, installment.paid_amount, installment.payroll_run_line_id = (
+            "due", Decimal("0"), None)
+        loan = await db.get(EmployeeLoan, installment.loan_id)
+        if loan:
+            loan.outstanding_principal = money(
+                loan.outstanding_principal + installment.principal_amount)
+            if loan.status == "repaid" and loan.outstanding_principal > 0:
+                loan.status = "active"
+    for remittance in remittances:
+        remittance.status = "cancelled"
+    run.status = "reversed"
+    await audit(db, tenant_id, "payroll.run_reversed", "payroll_run", str(run.id), {
+        "run_number": run.run_number, "reversal_journal_id": str(reversal.id),
+        "cancelled_remittances": len(remittances),
+    }, str(user_id), reason=reason.strip())
+    return run
+
+
 async def pay_payroll_remittance(db: AsyncSession, tenant_id: uuid.UUID, remittance_id: uuid.UUID,
                                  payload: dict[str, Any], user_id: uuid.UUID) -> PayrollRemittance:
     remittance = await db.scalar(select(PayrollRemittance).join(
@@ -428,6 +500,13 @@ async def pay_payroll_remittance(db: AsyncSession, tenant_id: uuid.UUID, remitta
             PayrollRemittance.id == remittance_id, PayrollRun.tenant_id == tenant_id).with_for_update())
     if not remittance or remittance.status != "due":
         raise ValueError("payroll remittance is not awaiting payment")
+    run = await db.scalar(select(PayrollRun).where(
+        PayrollRun.id == remittance.payroll_run_id, PayrollRun.tenant_id == tenant_id).with_for_update())
+    if not run or run.status != "paid":
+        # Statutory deductions come out of salaries: remitting before the
+        # employees were actually disbursed is a cash-flow anomaly the ledger
+        # must refuse (M5 remediation).
+        raise ValueError("disburse the payroll run before remitting its statutory deductions")
     payment_date = payload["paid_on"]
     payment_date = date.fromisoformat(payment_date) if isinstance(payment_date, str) else payment_date
     source = await _asset_account(db, tenant_id, uuid.UUID(str(payload["payment_account_id"])))

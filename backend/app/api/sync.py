@@ -1,5 +1,4 @@
 import uuid
-from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,35 +8,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.authorization import authorize
 from app.core.security import CurrentActor, current_actor
 from app.db.session import get_db
-from app.models.catalog import Product
 from app.models.sync import SyncCommand, SyncConflict, SyncDevice
 from app.schemas.sync import (ConflictResolution, DeviceRegister, SyncCommandResult,
                               SyncPushRequest)
 from app.services.sync import (DeviceRegistrationError, latest_outbox_cursor, list_outbox,
                                process_command, register_device)
 
+from app.services.sync_authorization import authorize_sync_command
+
 router = APIRouter(prefix="/sync", tags=["sync"])
-
-
-async def sale_has_price_override(db: AsyncSession, tenant_id: uuid.UUID,
-                                  payload: dict) -> bool:
-    """Apply the same price-override rule as the live POS endpoint."""
-    raw_lines = payload.get("lines", [])
-    priced_lines = [line for line in raw_lines if isinstance(line, dict) and line.get("unit_price") is not None]
-    if not priced_lines:
-        return False
-    try:
-        product_ids = [uuid.UUID(str(line["product_id"])) for line in priced_lines]
-        requested_prices = {uuid.UUID(str(line["product_id"])): Decimal(str(line["unit_price"]))
-                            for line in priced_lines}
-    except (KeyError, ValueError, TypeError, InvalidOperation):
-        # The command service will report malformed sale content as a conflict.
-        return False
-    products = (await db.scalars(select(Product).where(
-        Product.tenant_id == tenant_id, Product.id.in_(product_ids)))).all()
-    prices = {product.id: product.selling_price for product in products}
-    return any(prices.get(product_id) != requested_price
-               for product_id, requested_price in requested_prices.items())
 
 
 @router.post("/devices")
@@ -92,29 +71,7 @@ async def push_commands(request: SyncPushRequest, db: AsyncSession = Depends(get
                                              status="duplicate" if existing.status == "accepted" else existing.status,
                                              result=existing.result, error=existing.last_error))
             continue
-        branch_values = []
-        if command.command_type == "inventory.transfer":
-            branch_values = [command.payload.get("source_branch_id"),
-                             command.payload.get("destination_branch_id")]
-        elif "branch_id" in command.payload:
-            branch_values = [command.payload["branch_id"]]
-        if branch_values:
-            from app.core.security import assert_branch_access
-            try:
-                for branch_value in branch_values:
-                    assert_branch_access(actor, uuid.UUID(str(branch_value)))
-            except (ValueError, TypeError) as error:
-                raise HTTPException(422, "command branch scope is invalid") from error
-        permission_map = {"inventory.receive": "inventory.receive", "inventory.adjust": "inventory.adjust",
-                          "inventory.transfer": "inventory.adjust", "inventory.count": "inventory.adjust",
-                          "purchasing.create": "purchasing.create", "purchasing.approve": "purchasing.approve",
-                          "purchasing.receive": "purchasing.receive", "sale.create": "sales.create"}
-        await authorize(db, actor, permission_map[command.command_type], request=command.payload)
-        if command.command_type == "sale.create":
-            if command.payload.get("discount", 0):
-                await authorize(db, actor, "sales.discount", request=command.payload)
-            if await sale_has_price_override(db, actor.tenant_id, command.payload):
-                await authorize(db, actor, "sales.price_override", request=command.payload)
+        await authorize_sync_command(db, actor, command.command_type, command.payload)
         # Offline POS payloads deliberately do not trust a browser-provided
         # cashier identity. Bind the authenticated operator before recording
         # and executing the command, just as the online POS endpoint does.
@@ -138,11 +95,12 @@ async def retry_command(command_id: str, actor: CurrentActor = Depends(current_a
                         db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "sync.conflicts.resolve")
     record = await db.scalar(select(SyncCommand).where(
-        SyncCommand.command_id == command_id, SyncCommand.tenant_id == actor.tenant_id))
+        SyncCommand.command_id == command_id, SyncCommand.tenant_id == actor.tenant_id).with_for_update())
     if not record:
         raise HTTPException(404, "sync command not found")
     if record.status in {"accepted", "failed", "conflict", "dead_letter"}:
         raise HTTPException(409, "resolve the command conflict before retrying it")
+    await authorize_sync_command(db, actor, record.command_type, record.payload)
     status, result, error = await process_command(db, record)
     await db.commit()
     return SyncCommandResult(command_id=record.command_id, status=status,
@@ -183,10 +141,12 @@ async def resolve_conflict(conflict_id: uuid.UUID, data: ConflictResolution,
     await authorize(db, actor, "sync.conflicts.resolve")
     conflict = await db.scalar(select(SyncConflict).where(
         SyncConflict.id == conflict_id, SyncConflict.tenant_id == actor.tenant_id,
-        SyncConflict.status == "open"))
+        SyncConflict.status == "open").with_for_update())
     if not conflict:
         raise HTTPException(404, "open sync conflict not found")
-    command = await db.get(SyncCommand, conflict.command_id)
+    command = await db.scalar(select(SyncCommand).where(
+        SyncCommand.id == conflict.command_id, SyncCommand.tenant_id == actor.tenant_id,
+    ).with_for_update())
     if not command:
         raise HTTPException(404, "sync command not found")
     conflict.status = "resolved"
@@ -194,6 +154,7 @@ async def resolve_conflict(conflict_id: uuid.UUID, data: ConflictResolution,
     conflict.resolved_by = actor.user_id
     conflict.resolution_payload = data.payload
     if data.resolution == "retry":
+        await authorize_sync_command(db, actor, command.command_type, command.payload)
         command.dead_lettered = False
         command.status = "pending"
         command.attempts = 0

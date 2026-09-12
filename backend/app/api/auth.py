@@ -21,6 +21,7 @@ from app.core.security import (
 )
 from app.db.session import get_db
 from app.models.audit import AuditEvent
+from app.services.audit_presentation import describe_audit_events
 from app.models.licensing import AdminSystemLicense, LicensePlan, TenantModuleLicense
 from app.models.organization import Branch, Employee, Tenant, TenantSettings
 from app.models.rbac import Role
@@ -484,10 +485,7 @@ async def audit_events(
                 "closure_reason": session.closure_reason,
             }
 
-    def actor_summary(user: User | None, source: str = "audit") -> dict | None:
-        if not user:
-            return None
-        return {"id": str(user.id), "name": user.full_name, "email": user.email, "source": source}
+    descriptions = await describe_audit_events(db, list(events), actors=actors)
 
     response = []
     for item in events:
@@ -497,21 +495,14 @@ async def audit_events(
                 context = cash_context.get(uuid.UUID(item.entity_id))
             except (TypeError, ValueError):
                 context = None
-        event_actor = actor_summary(actors.get(item.actor_id)) if item.actor_id else None
-        # Historic events predate actor capture. Cash sessions can be safely
-        # attributed to their operator, while worker actions remain System.
-        if not event_actor and (item.device_id or "").startswith("system:"):
-            event_actor = {"id": None, "name": "System automation", "email": None, "source": "system"}
-        elif not event_actor and context and context.get("operator"):
-            event_actor = context["operator"]
         response.append({
             "id": str(item.id), "action": item.action,
             "entity_type": item.entity_type, "entity_id": item.entity_id,
             "actor_id": str(item.actor_id) if item.actor_id else None,
-            "actor": event_actor, "device_id": item.device_id,
+            "device_id": item.device_id,
             "before": item.before_data, "after": item.after_data,
             "context": context, "reason": item.reason,
-            "created_at": item.created_at.isoformat(),
+            **descriptions[item.id],
         })
     return response
 

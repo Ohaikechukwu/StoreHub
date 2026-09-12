@@ -35,6 +35,7 @@ from app.schemas.accounting import (
     LedgerSettlementCreate,
 )
 from app.services.accounting import (
+    PROTECTED_CODES,
     approve_journal,
     close_fiscal_period,
     create_account,
@@ -56,6 +57,7 @@ from app.services.bank_reconciliation import (
     confirm_match,
     locked_statement,
     reconcile_statement,
+    validate_statement_continuity,
 )
 
 router = APIRouter(prefix="/accounting", tags=["accounting"])
@@ -137,7 +139,10 @@ async def approve_budget(
     actor: CurrentActor = Depends(current_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    await authorize(db, actor, "accounting.manage")
+    # Approval is deliberately a different capability from creation, mirroring
+    # the journal maker-checker: accounting.manage drafts, accounting.approve
+    # commits the budget.
+    await authorize(db, actor, "accounting.approve")
     budget = await db.scalar(
         select(Budget)
         .where(Budget.id == budget_id, Budget.tenant_id == actor.tenant_id)
@@ -269,6 +274,12 @@ async def add_bank_statement(
     )
     if not account_record:
         raise HTTPException(400, "select an active system cash or settlement account")
+    try:
+        await validate_statement_continuity(
+            db, actor.tenant_id, data.account_id, data.statement_date, data.opening_balance
+        )
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
     statement = BankStatement(tenant_id=actor.tenant_id, **data.model_dump())
     db.add(statement)
     await db.flush()
@@ -472,7 +483,7 @@ async def list_accounts(
             "active": item.active,
             "is_system": item.is_system,
             "allow_manual_posting": item.allow_manual_posting
-            and item.code not in {"1100", "1200", "2000", "2100", "2110", "2120", "2130", "2205"},
+            and item.code not in PROTECTED_CODES,
             "settlement_allowed": item.active
             and item.account_type == "asset"
             and item.code in SETTLEMENT_CODES,
@@ -508,6 +519,68 @@ async def add_account(
         "name": record.name,
         "account_type": record.account_type,
     }
+
+
+async def _set_account_active(
+    account_id: uuid.UUID,
+    active: bool,
+    actor: CurrentActor,
+    db: AsyncSession,
+) -> dict:
+    account_record = await db.scalar(
+        select(Account)
+        .where(Account.id == account_id, Account.tenant_id == actor.tenant_id)
+        .with_for_update()
+    )
+    if not account_record:
+        raise HTTPException(404, "account not found")
+    if account_record.is_system or account_record.code in PROTECTED_CODES:
+        # System/control accounts stay in the workspace in both directions:
+        # every operational posting path relies on their existence and type.
+        raise HTTPException(
+            400, "system and control accounts cannot be activated or deactivated manually"
+        )
+    if account_record.active == active:
+        raise HTTPException(
+            409, "account is already active" if active else "account is already inactive"
+        )
+    account_record.active = active
+    await audit(
+        db,
+        actor.tenant_id,
+        "account.activated" if active else "account.deactivated",
+        "account",
+        str(account_record.id),
+        {"code": account_record.code, "name": account_record.name},
+        str(actor.user_id),
+    )
+    await db.commit()
+    return {
+        "id": str(account_record.id),
+        "code": account_record.code,
+        "name": account_record.name,
+        "active": account_record.active,
+    }
+
+
+@router.post("/accounts/{account_id}/deactivate")
+async def deactivate_account(
+    account_id: uuid.UUID,
+    actor: CurrentActor = Depends(current_actor),
+    db: AsyncSession = Depends(get_db),
+):
+    await authorize(db, actor, "accounting.manage")
+    return await _set_account_active(account_id, False, actor, db)
+
+
+@router.post("/accounts/{account_id}/activate")
+async def activate_account(
+    account_id: uuid.UUID,
+    actor: CurrentActor = Depends(current_actor),
+    db: AsyncSession = Depends(get_db),
+):
+    await authorize(db, actor, "accounting.manage")
+    return await _set_account_active(account_id, True, actor, db)
 
 
 @router.post("/journals")
@@ -749,16 +822,19 @@ async def add_payable(
 
 @router.get("/payables")
 async def list_payables(
-    actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
+    limit: int | None = None,
+    actor: CurrentActor = Depends(current_actor),
+    db: AsyncSession = Depends(get_db),
 ):
     await authorize(db, actor, "accounting.read")
-    records = (
-        await db.scalars(
-            select(Payable)
-            .where(Payable.tenant_id == actor.tenant_id)
-            .order_by(Payable.created_at.desc())
-        )
-    ).all()
+    query = (
+        select(Payable)
+        .where(Payable.tenant_id == actor.tenant_id)
+        .order_by(Payable.created_at.desc())
+    )
+    if limit is not None:
+        query = query.limit(max(1, min(limit, 1000)))
+    records = (await db.scalars(query)).all()
     return [
         {
             "id": str(item.id),
@@ -853,16 +929,19 @@ async def add_receivable(
 
 @router.get("/receivables")
 async def list_receivables(
-    actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
+    limit: int | None = None,
+    actor: CurrentActor = Depends(current_actor),
+    db: AsyncSession = Depends(get_db),
 ):
     await authorize(db, actor, "accounting.read")
-    records = (
-        await db.scalars(
-            select(Receivable)
-            .where(Receivable.tenant_id == actor.tenant_id)
-            .order_by(Receivable.created_at.desc())
-        )
-    ).all()
+    query = (
+        select(Receivable)
+        .where(Receivable.tenant_id == actor.tenant_id)
+        .order_by(Receivable.created_at.desc())
+    )
+    if limit is not None:
+        query = query.limit(max(1, min(limit, 1000)))
+    records = (await db.scalars(query)).all()
     return [
         {
             "id": str(item.id),
@@ -923,16 +1002,19 @@ async def settle_receivable_document(
 
 @router.get("/journals")
 async def list_journals(
-    actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
+    limit: int | None = None,
+    actor: CurrentActor = Depends(current_actor),
+    db: AsyncSession = Depends(get_db),
 ):
     await authorize(db, actor, "accounting.read")
-    entries = (
-        await db.scalars(
-            select(JournalEntry)
-            .where(JournalEntry.tenant_id == actor.tenant_id)
-            .order_by(JournalEntry.created_at.desc())
-        )
-    ).all()
+    query = (
+        select(JournalEntry)
+        .where(JournalEntry.tenant_id == actor.tenant_id)
+        .order_by(JournalEntry.created_at.desc())
+    )
+    if limit is not None:
+        query = query.limit(max(1, min(limit, 1000)))
+    entries = (await db.scalars(query)).all()
     return [
         {
             "id": str(item.id),
@@ -999,38 +1081,35 @@ async def accounting_dashboard(
     actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)
 ):
     await authorize(db, actor, "accounting.read")
-    payables = (await db.scalars(select(Payable).where(Payable.tenant_id == actor.tenant_id))).all()
-    receivables = (
-        await db.scalars(select(Receivable).where(Receivable.tenant_id == actor.tenant_id))
-    ).all()
-    journals = (
-        await db.scalars(select(JournalEntry).where(JournalEntry.tenant_id == actor.tenant_id))
-    ).all()
+    # Aggregated in SQL: loading every document and journal into Python does
+    # not survive a real ledger (L2 remediation).
+    open_payables = await db.scalar(
+        select(func.coalesce(func.sum(Payable.amount - Payable.paid_amount), 0)).where(
+            Payable.tenant_id == actor.tenant_id,
+            Payable.status.not_in({"paid", "voided", "cancelled"}),
+        )
+    )
+    open_receivables = await db.scalar(
+        select(func.coalesce(func.sum(Receivable.amount - Receivable.received_amount), 0)).where(
+            Receivable.tenant_id == actor.tenant_id,
+            Receivable.status.not_in({"paid", "voided", "cancelled"}),
+        )
+    )
+    unposted_journals = await db.scalar(
+        select(func.count(JournalEntry.id)).where(
+            JournalEntry.tenant_id == actor.tenant_id, JournalEntry.posted.is_(False)
+        )
+    )
+    pending_journals = await db.scalar(
+        select(func.count(JournalEntry.id)).where(
+            JournalEntry.tenant_id == actor.tenant_id, JournalEntry.approval_status == "pending"
+        )
+    )
     return {
-        "open_payables": str(
-            sum(
-                (
-                    item.amount - item.paid_amount
-                    for item in payables
-                    if item.status not in {"paid", "voided", "cancelled"}
-                ),
-                start=0,
-            )
-        ),
-        "open_receivables": str(
-            sum(
-                (
-                    item.amount - item.received_amount
-                    for item in receivables
-                    if item.status not in {"paid", "voided", "cancelled"}
-                ),
-                start=0,
-            )
-        ),
-        "unposted_journals": sum(1 for item in journals if not item.posted),
-        "pending_approval_journals": sum(
-            1 for item in journals if item.approval_status == "pending"
-        ),
+        "open_payables": str(open_payables),
+        "open_receivables": str(open_receivables),
+        "unposted_journals": int(unposted_journals or 0),
+        "pending_approval_journals": int(pending_journals or 0),
     }
 
 

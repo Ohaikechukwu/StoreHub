@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.accounting import JournalEntry, JournalLine, Receivable
+from app.models.accounting import Account, JournalEntry, JournalLine, Receivable
 from app.models.catalog import Product
 from app.models.inventory import StockBalance, StockMovement
 from app.models.organization import Branch
@@ -49,7 +49,67 @@ async def tender_account(db: AsyncSession, tenant_id: uuid.UUID, method: str):
     details = TENDER_ACCOUNTS.get(method)
     if not details:
         raise ValueError("unsupported payment method")
-    return await account(db, tenant_id, *details)
+    if details[0] == "1000":
+        # Plain cash stays manually postable: opening balances have no other
+        # posting path. Clearing/control tenders do not (M7 remediation).
+        record = await account(db, tenant_id, *details)
+    else:
+        record = await account(db, tenant_id, details[0], details[1], details[2],
+                               is_system=True, allow_manual_posting=False)
+    if not record.active:
+        raise ValueError(f"the {record.name.lower()} account is inactive")
+    return record
+
+
+def _refund_allocations(sale: Sale, quantities_prices: list[tuple[Decimal, Decimal]]
+                        ) -> list[tuple[Decimal, Decimal]]:
+    """Deterministic (net, tax) refund value for each returned line.
+
+    The sale's discount and tax rate are shared out across the returned lines
+    in proportion to their gross value, so a refund returns what the customer
+    actually paid. Sale facts are immutable after posting, which keeps every
+    recomputation of a return's allocation identical.
+    """
+    subtotal = Decimal(sale.subtotal or 0)
+    discount = Decimal(sale.discount or 0)
+    tax_rate = Decimal(sale.tax_rate or 0)
+    parts: list[tuple[Decimal, Decimal]] = []
+    for quantity, unit_price in quantities_prices:
+        gross = money(quantity * unit_price)
+        discount_share = money(discount * gross / subtotal) if subtotal else Decimal("0.00")
+        net = gross - discount_share
+        tax = money(net * tax_rate / Decimal("100"))
+        parts.append((net, tax))
+    return parts
+
+
+async def _posted_refund_split(db: AsyncSession, tenant_id: uuid.UUID,
+                               return_ids: list[uuid.UUID]) -> tuple[Decimal, Decimal]:
+    """(refunded to tender/credit notes, refunded to receivables) of posted returns.
+
+    Derived from the returns' journal credit lines, so voided returns are
+    excluded and no extra bookkeeping column is needed.
+    """
+    tender_codes = {details[0] for details in TENDER_ACCOUNTS.values()} | {"2200"}
+    rows = (await db.execute(
+        select(Account.code, JournalLine.credit)
+        .select_from(JournalEntry)
+        .join(SaleReturn, SaleReturn.id == JournalEntry.reference_id)
+        .join(JournalLine, JournalLine.journal_entry_id == JournalEntry.id)
+        .join(Account, Account.id == JournalLine.account_id)
+        .where(
+            JournalEntry.tenant_id == tenant_id,
+            JournalEntry.reference_type == "sale_return",
+            JournalEntry.reference_id.in_(return_ids),
+            SaleReturn.status == "posted",
+            JournalLine.credit > 0,
+        )
+    )).all() if return_ids else []
+    to_tender = sum((Decimal(credit) for code, credit in rows if code in tender_codes),
+                    Decimal("0.00"))
+    to_ar = sum((Decimal(credit) for code, credit in rows if code == "1100"),
+                Decimal("0.00"))
+    return to_tender, to_ar
 
 
 async def _movement_allocations(db: AsyncSession, reference_type: str, reference_id: uuid.UUID) -> list[StockMovement]:
@@ -366,7 +426,61 @@ async def refund_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID
             raise ValueError("refund quantity exceeds sale quantity")
         validate_sale_quantity(product, quantity)
 
-    returned = Decimal("0")
+    # Everything below is computed before any row is written, so a rejected
+    # refund never leaves a partial return receipt behind.
+    payments = (await db.scalars(select(Payment).where(Payment.sale_id == sale.id))).all()
+    paid_portion = sum((Decimal(payment.amount) for payment in payments
+                        if payment.method != "credit"), Decimal("0.00"))
+    prior_posted_ids = sorted({line.sale_return_id for line in prior_returns})
+    refunded_to_tender, refunded_to_ar = await _posted_refund_split(
+        db, tenant_id, prior_posted_ids)
+
+    allocations = _refund_allocations(sale, [
+        (quantity, Decimal(by_product[product_id].unit_price or 0))
+        for product_id, quantity in requested_by_product.items()
+    ])
+    prior_total = sum((net + tax for net, tax in _refund_allocations(sale, [
+        (Decimal(line.quantity), Decimal(line.unit_price or 0)) for line in prior_returns
+    ])), Decimal("0.00"))
+    refund_total = sum((net + tax for net, tax in allocations), Decimal("0.00"))
+    # The final return of a sale absorbs the cumulative rounding residual so
+    # that all refunds together return exactly what the customer paid.
+    if all(
+        returned_by_product.get(str(sale_line.product_id), Decimal(0))
+        + requested_by_product.get(str(sale_line.product_id), Decimal(0)) >= Decimal(sale_line.quantity)
+        for sale_line in sale_lines
+    ):
+        residual = Decimal(sale.total) - prior_total - refund_total
+        if residual:
+            index = max(range(len(allocations)), key=lambda i: allocations[i][0] + allocations[i][1])
+            net, tax = allocations[index]
+            adjusted = net + tax + residual
+            allocations[index] = (adjusted if adjusted > 0 else Decimal("0.00"), Decimal("0.00"))
+        refund_total = sum((net + tax for net, tax in allocations), Decimal("0.00"))
+    total_net = sum((net for net, _ in allocations), Decimal("0.00"))
+    total_tax = sum((tax for _, tax in allocations), Decimal("0.00"))
+    to_tender = min(refund_total, max(paid_portion - refunded_to_tender, Decimal("0.00")))
+    to_ar = refund_total - to_tender
+    if refund_method in {"cash", "card", "bank_transfer"} and refund_total > 0 and to_tender <= 0:
+        # A cash-like refund must actually move money from the tender. When no
+        # paid balance remains, the outstanding credit balance is refunded
+        # against the customer's account instead.
+        raise ValueError("the sale's paid balance has already been refunded; "
+                         "refund the remaining credit balance as a credit note")
+    credit_receivables: list[Receivable] = []
+    if to_ar > 0:
+        credit_receivables = (await db.scalars(select(Receivable).where(
+            Receivable.tenant_id == tenant_id, Receivable.source_type == "pos_credit_sale",
+            Receivable.source_id == sale.id,
+            Receivable.status.in_(["open", "partially_paid"])).order_by(
+                Receivable.created_at, Receivable.id))).all()
+        outstanding = sum((Decimal(receivable.amount) - Decimal(receivable.received_amount or 0)
+                           for receivable in credit_receivables), Decimal("0.00"))
+        if outstanding < to_ar:
+            raise ValueError(
+                "refund exceeds the customer's outstanding credit balance; "
+                "settle the account before refunding")
+
     returned_cost = Decimal("0")
     refund = SaleReturn(id=uuid.UUID(str(requested_return_id)) if requested_return_id else None,
                         tenant_id=tenant_id, sale_id=sale.id, branch_id=sale.branch_id,
@@ -392,11 +506,8 @@ async def refund_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID
                 db, tenant_id, sale.branch_id, line, quantity, device_id,
                 "sale_return_line", return_line.id, str(sale.receipt_number),
             )
-        returned += line_total
         returned_cost += line_cost
-    if returned <= 0:
-        raise ValueError("refund requires at least one line")
-    refund.total = returned
+    refund.total = refund_total
     posted_returns = (await db.scalars(select(SaleReturn).where(
         SaleReturn.sale_id == sale.id, SaleReturn.status == "posted"))).all()
     total_returned = sum((Decimal(item.total) for item in posted_returns), Decimal(0))
@@ -404,35 +515,63 @@ async def refund_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID
         sale.status = "refunded"
     else:
         sale.status = "partially_refunded"
-    revenue = await account(db, tenant_id, "4000", "Sales revenue", "income")
-    inventory = await account(db, tenant_id, "1200", "Inventory", "asset")
-    cogs = await account(db, tenant_id, "5000", "Cost of goods sold", "expense")
-    settlement_account = (await account(db, tenant_id, "2200", "Customer credit notes", "liability")
-                          if refund_method == "credit_note"
-                          else await tender_account(db, tenant_id, refund_method))
     journal = JournalEntry(tenant_id=tenant_id, reference_type="sale_return", reference_id=refund.id,
                            description=f"Refund for {sale.receipt_number}")
     db.add(journal)
     await db.flush()
-    db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id,
-                       debit=returned, credit=0))
-    db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement_account.id,
-                       debit=0, credit=returned))
+    if refund_total > 0:
+        revenue = await account(db, tenant_id, "4000", "Sales revenue", "income")
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id,
+                           debit=total_net, credit=0))
+        if total_tax > 0:
+            vat_payable = await account(db, tenant_id, "2205", "VAT payable", "liability")
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=vat_payable.id,
+                               debit=total_tax, credit=0))
+        if to_tender > 0:
+            settlement_account = (await account(db, tenant_id, "2200", "Customer credit notes", "liability")
+                                  if refund_method == "credit_note"
+                                  else await tender_account(db, tenant_id, refund_method))
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement_account.id,
+                               debit=0, credit=to_tender))
+        if to_ar > 0:
+            receivable_account = await tender_account(db, tenant_id, "credit")
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=receivable_account.id,
+                               debit=0, credit=to_ar))
+    # A fully discounted sale refunds no money; the journal still exists for
+    # the COGS lines and the audit trail.
     if condition == "resellable" and returned_cost:
+        inventory = await account(db, tenant_id, "1200", "Inventory", "asset")
+        cogs = await account(db, tenant_id, "5000", "Cost of goods sold", "expense")
         db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
                            debit=returned_cost, credit=0))
         db.add(JournalLine(journal_entry_id=journal.id, account_id=cogs.id,
                            debit=0, credit=returned_cost))
+    remaining_ar = to_ar
+    for receivable in credit_receivables:
+        if remaining_ar <= 0:
+            break
+        relief = min(remaining_ar, Decimal(receivable.amount) - Decimal(receivable.received_amount or 0))
+        if relief <= 0:
+            continue
+        receivable.amount = Decimal(receivable.amount) - relief
+        if Decimal(receivable.amount) <= 0:
+            # Fully credit-noted: the document no longer represents a debt.
+            receivable.status = "voided"
+        elif Decimal(receivable.received_amount or 0) >= Decimal(receivable.amount):
+            receivable.status = "paid"
+        remaining_ar -= relief
     await audit(db, tenant_id, "sale.refunded", "sale_return", str(refund.id), {
-        "sale_id": str(sale.id), "total": str(returned), "status": sale.status,
+        "sale_id": str(sale.id), "total": str(refund_total), "status": sale.status,
         "refund_method": refund_method, "item_condition": condition,
         "returned_to_stock": condition == "resellable",
+        "revenue_reversed": str(total_net), "vat_reversed": str(total_tax),
+        "refunded_to_tender": str(to_tender), "refunded_to_credit": str(to_ar),
         "journal_entry_id": str(journal.id),
     }, device_id)
-    await reverse_sale_loyalty(db, tenant_id, sale, refund.id, returned,
+    await reverse_sale_loyalty(db, tenant_id, sale, refund.id, refund_total,
                                uuid.UUID(str(payload["refunded_by_user_id"]))
                                if payload.get("refunded_by_user_id") else None)
-    return {"sale_return_id": str(refund.id), "sale_id": str(sale.id), "total": str(returned)}
+    return {"sale_return_id": str(refund.id), "sale_id": str(sale.id), "total": str(refund_total)}
 
 
 async def void_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID,
@@ -537,10 +676,59 @@ async def void_sale_return(db: AsyncSession, tenant_id: uuid.UUID, return_id: uu
                            description=f"Voided return for {sale.receipt_number}: {reason}")
     db.add(journal)
     await db.flush()
-    db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement_account.id,
-                       debit=refund.total, credit=0))
-    db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id,
-                       debit=0, credit=refund.total))
+    # Reversal mirrors the original refund journal. Returns posted before the
+    # discount/tax allocation change store gross totals; those reverse gross,
+    # exactly as they were posted.
+    void_parts = _refund_allocations(sale, [
+        (Decimal(line.quantity), Decimal(line.unit_price or 0)) for line in lines
+    ])
+    void_net = sum((net for net, _ in void_parts), Decimal("0.00"))
+    void_tax = sum((tax for _, tax in void_parts), Decimal("0.00"))
+    void_to_tender, void_to_ar = (Decimal("0.00"), Decimal("0.00"))
+    if Decimal(refund.total) == void_net + void_tax:
+        void_to_tender, void_to_ar = await _posted_refund_split(db, tenant_id, [refund.id])
+        if void_to_tender > 0:
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement_account.id,
+                               debit=void_to_tender, credit=0))
+        if void_to_ar > 0:
+            receivable_account = await tender_account(db, tenant_id, "credit")
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=receivable_account.id,
+                               debit=void_to_ar, credit=0))
+        if void_net > 0:
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id,
+                               debit=0, credit=void_net))
+        if void_tax > 0:
+            vat_payable = await account(db, tenant_id, "2205", "VAT payable", "liability")
+            db.add(JournalLine(journal_entry_id=journal.id, account_id=vat_payable.id,
+                               debit=0, credit=void_tax))
+    else:
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement_account.id,
+                           debit=refund.total, credit=0))
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id,
+                           debit=0, credit=refund.total))
+    if void_to_ar > 0:
+        # Re-open the receivable documents the refund credited, most recently
+        # depleted first, and restore each document's status from its balance.
+        receivables = (await db.scalars(select(Receivable).where(
+            Receivable.tenant_id == tenant_id, Receivable.source_type == "pos_credit_sale",
+            Receivable.source_id == sale.id).order_by(
+                Receivable.created_at.desc(), Receivable.id.desc()))).all()
+        remaining = void_to_ar
+        for receivable in receivables:
+            if remaining <= 0:
+                break
+            receivable.amount = Decimal(receivable.amount) + remaining
+            received = Decimal(receivable.received_amount or 0)
+            amount = Decimal(receivable.amount)
+            if amount <= 0:
+                receivable.status = "voided"
+            elif received >= amount:
+                receivable.status = "paid"
+            elif received > 0:
+                receivable.status = "partially_paid"
+            else:
+                receivable.status = "open"
+            remaining = Decimal("0.00")
     reversed_return_cost = sum((Decimal(line.unit_cost or 0) * Decimal(line.quantity)
                                 for line in lines), Decimal("0"))
     if refund.item_condition == "resellable" and reversed_return_cost:
@@ -760,14 +948,19 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
     )
     discount += loyalty_discount
     taxable_amount = money(subtotal - discount)
-    # Tax is a declared tenant policy, not a per-request knob: accept only a
-    # rate the tenant has approved in the tax-rate register. Tenants that have
-    # never configured a rate keep the legacy untaxed/declared-rate behavior.
+    # Tax is a declared tenant policy, not a per-request knob: a rate must be
+    # approved in the tax-rate register before any sale can charge it. Without
+    # this, an empty register would let a client post an arbitrary VAT
+    # liability on every sale.
     tax_rate = Decimal(str(payload.get("tax_rate") or 0))
     if tax_rate:
         approved_rates = set((await db.scalars(select(TaxRate.rate).where(
             TaxRate.tenant_id == tenant_id, TaxRate.active.is_(True)))).all())
-        if approved_rates and tax_rate not in approved_rates:
+        if not approved_rates:
+            raise ValueError(
+                "no approved tax rates are configured for this company; "
+                "add the rate to the tax register before charging tax")
+        if tax_rate not in approved_rates:
             raise ValueError(
                 f"tax rate {tax_rate}% is not an approved rate for this company")
     tax_amount = money(taxable_amount * tax_rate / Decimal("100"))
@@ -859,6 +1052,10 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
     await db.flush()
     for payment in payments:
         amount = money(payment["amount"])
+        # A fully discounted sale has a zero total: skip zero-value lines so
+        # the one-sided journal-line check is not violated.
+        if amount <= 0:
+            continue
         settlement = await tender_account(db, tenant_id, payment["method"])
         db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement.id, debit=amount, credit=0))
         if payment["method"] == "credit":
@@ -868,7 +1065,8 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
                 received_amount=0, status="open", branch_id=branch_id, due_date=date.today(),
                 source_type="pos_credit_sale", source_id=sale.id, source_journal_entry_id=journal.id,
             ))
-    db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id, debit=0, credit=taxable_amount))
+    if taxable_amount > 0:
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=revenue.id, debit=0, credit=taxable_amount))
     if tax_amount:
         db.add(JournalLine(journal_entry_id=journal.id, account_id=vat_payable.id, debit=0, credit=tax_amount))
     if total_cost:

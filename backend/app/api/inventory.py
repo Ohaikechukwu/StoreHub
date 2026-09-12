@@ -1,18 +1,15 @@
 import uuid
 from datetime import date, timedelta
-from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import authorize
 from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
-from app.models.accounting import JournalEntry, JournalLine
 from app.models.catalog import Product
-from app.models.inventory import InventoryWriteOff, ProductBatch, StockBalance, StockMovement
-from app.models.organization import Branch
+from app.models.inventory import InventoryWriteOff, ProductBatch, StockBalance
 from app.schemas.inventory import (
     BulkInventoryReceive,
     InventoryReceive,
@@ -20,11 +17,10 @@ from app.schemas.inventory import (
     InventoryWriteOffCreate,
     StockCountCreate,
 )
-from app.services.audit import audit
-from app.services.common import account
 from app.services.inventory import (
     LOW_STOCK_QUANTITY,
     post_stock_count,
+    receive_opening_stock,
     receive_stock,
     transfer_stock,
     write_off_stock,
@@ -162,87 +158,10 @@ async def bulk_receive(data: BulkInventoryReceive, actor: CurrentActor = Depends
     """Import opening stock in bulk, with one durable movement per CSV line."""
     await authorize(db, actor, "inventory.receive", request={"branch_id": str(data.branch_id)})
     assert_branch_access(actor, data.branch_id)
-    branch = await db.scalar(select(Branch).where(
-        Branch.id == data.branch_id, Branch.tenant_id == actor.tenant_id, Branch.active.is_(True)))
-    if not branch:
-        raise HTTPException(404, "active branch not found")
-
-    stock_codes = {item.stock_code.strip().upper() for item in data.items}
-    products = (await db.scalars(select(Product).where(
-        Product.tenant_id == actor.tenant_id, Product.sku.in_(stock_codes), Product.active.is_(True)))).all()
-    products_by_code = {product.sku: product for product in products}
-    unknown_codes = sorted(stock_codes - set(products_by_code))
-    if unknown_codes:
-        raise HTTPException(422, "unknown stock code: " + ", ".join(unknown_codes[:10]))
-
-    for position, item in enumerate(data.items, start=1):
-        if item.expiry_date and not item.batch_number:
-            raise HTTPException(422, f"row {position}: batch_number is required when expiry_date is supplied")
-
-    product_ids = [product.id for product in products]
-    balances = (await db.scalars(select(StockBalance).where(
-        StockBalance.tenant_id == actor.tenant_id, StockBalance.branch_id == data.branch_id,
-        StockBalance.product_id.in_(product_ids)))).all()
-    balances_by_product = {balance.product_id: balance for balance in balances}
-    batch_rows = (await db.scalars(select(ProductBatch).where(
-        ProductBatch.tenant_id == actor.tenant_id, ProductBatch.branch_id == data.branch_id,
-        ProductBatch.product_id.in_(product_ids)))).all()
-    batches_by_key = {(batch.product_id, batch.batch_number): batch for batch in batch_rows}
-
-    movements: list[StockMovement] = []
-    total_quantity = Decimal("0")
-    for item in data.items:
-        stock_code = item.stock_code.strip().upper()
-        product = products_by_code[stock_code]
-        balance = balances_by_product.get(product.id)
-        if not balance:
-            balance = StockBalance(tenant_id=actor.tenant_id, branch_id=data.branch_id,
-                                   product_id=product.id, quantity=0)
-            db.add(balance)
-            balances_by_product[product.id] = balance
-        balance.quantity = Decimal(balance.quantity or 0) + item.quantity
-        if item.batch_number:
-            key = (product.id, item.batch_number)
-            batch = batches_by_key.get(key)
-            if not batch:
-                batch = ProductBatch(tenant_id=actor.tenant_id, branch_id=data.branch_id,
-                                     product_id=product.id, batch_number=item.batch_number,
-                                     expiry_date=item.expiry_date, quantity=0, unit_cost=item.unit_cost)
-                db.add(batch)
-                batches_by_key[key] = batch
-            batch.quantity = Decimal(batch.quantity or 0) + item.quantity
-            batch.unit_cost = item.unit_cost
-            if item.expiry_date and not batch.expiry_date:
-                batch.expiry_date = item.expiry_date
-        movements.append(StockMovement(
-            tenant_id=actor.tenant_id, branch_id=data.branch_id, product_id=product.id,
-            quantity=item.quantity, unit_cost=item.unit_cost, movement_type="bulk_opening_stock",
-            batch_number=item.batch_number, reference_type="bulk_stock_import",
-            reason=f"{data.source_reference}: {data.reason}",
-        ))
-        total_quantity += item.quantity
-
-    db.add_all(movements)
-    await db.flush()
-    await audit(db, actor.tenant_id, "stock.bulk_received", "stock_import", "bulk-opening-stock",
-                {"branch_id": str(data.branch_id), "line_count": len(movements),
-                 "total_quantity": str(total_quantity),
-                 "source_reference": data.source_reference, "reason": data.reason,
-                 "stock_codes": sorted(stock_codes)[:20]}, str(actor.user_id))
-    amount = sum((item.quantity * item.unit_cost for item in data.items), Decimal("0"))
-    if amount:
-        inventory = await account(db, actor.tenant_id, "1200", "Inventory asset", "asset")
-        clearing = await account(db, actor.tenant_id, "3100", "Opening inventory clearing", "equity")
-        journal = JournalEntry(tenant_id=actor.tenant_id, reference_type="bulk_opening_stock",
-                               reference_id=uuid.uuid4(),
-                               description=f"Opening stock: {data.source_reference}")
-        db.add(journal)
-        await db.flush()
-        db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id, debit=amount, credit=0))
-        db.add(JournalLine(journal_entry_id=journal.id, account_id=clearing.id, debit=0, credit=amount))
+    result = await receive_opening_stock(db, actor.tenant_id, data.model_dump(mode="json"),
+                                         str(actor.user_id))
     await db.commit()
-    return {"received": len(movements), "branch_id": str(data.branch_id),
-            "total_quantity": str(total_quantity)}
+    return result
 
 
 @router.post("/transfers")

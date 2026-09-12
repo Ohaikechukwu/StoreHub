@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import JournalEntry, JournalLine, Receivable
@@ -22,6 +22,7 @@ from app.models.clinical import (
 from app.models.organization import Branch
 from app.services.accounting import account
 from app.services.audit import audit
+from app.services.common import money
 from app.services.inventory import allocate_stock_batch, allocate_stock_batches, adjust_stock
 from app.services.service_authorization import (
     assert_service_released,
@@ -339,6 +340,12 @@ async def update_insurance_claim(db: AsyncSession, tenant_id: uuid.UUID, claim_i
                 raise ValueError("settled amount exceeds the linked pharmacy invoice balance")
             await pay_pharmacy_invoice(db, tenant_id, invoice.id, settled_amount, device_id,
                                        receipt_account_code="1020", receipt_account_name="HMO remittance clearing")
+        else:
+            # No linked invoice (lab, radiology, generic, or unlinked claims):
+            # the remittance must still enter the ledger. There is no subledger
+            # document to relieve, so the receivable control is credited
+            # directly; the ledger-controls panel detects resulting drift.
+            await _post_claim_settlement(db, tenant_id, claim, settled_amount, device_id)
         claim.settled_amount = settled_amount
         claim.remittance_reference = remittance_reference
         claim.paid_at = datetime.now(timezone.utc)
@@ -350,6 +357,79 @@ async def update_insurance_claim(db: AsyncSession, tenant_id: uuid.UUID, claim_i
                  "settled_amount": str(claim.settled_amount) if claim.settled_amount else None,
                  "remittance_reference": claim.remittance_reference}, device_id)
     return claim
+
+
+async def _post_claim_settlement(db: AsyncSession, tenant_id: uuid.UUID, claim: InsuranceClaim,
+                                 settled_amount: Decimal, device_id: str) -> None:
+    clearing = await account(db, tenant_id, "1020", "HMO remittance clearing", "asset")
+    receivable = await account(db, tenant_id, "1100", "Patient receivables", "asset")
+    journal = JournalEntry(
+        tenant_id=tenant_id, reference_type="insurance_claim_settlement",
+        reference_id=claim.id,
+        description=f"HMO settlement {claim.insurer_name}: {claim.remittance_reference}"[:240])
+    db.add(journal)
+    await db.flush()
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=clearing.id,
+                       debit=money(settled_amount), credit=0))
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=receivable.id,
+                       debit=0, credit=money(settled_amount)))
+    await audit(db, tenant_id, "insurance_claim.settled", "insurance_claim", str(claim.id), {
+        "amount": str(money(settled_amount)),
+        "journal_entry_id": str(journal.id),
+    }, device_id)
+
+
+async def _claim_written_off_total(db: AsyncSession, tenant_id: uuid.UUID,
+                                   claim_id: uuid.UUID) -> Decimal:
+    """Cumulative prior write-offs: the credit side of this claim's write-off journals."""
+    total = await db.scalar(
+        select(func.coalesce(func.sum(JournalLine.credit), 0)).join(
+            JournalEntry, JournalEntry.id == JournalLine.journal_entry_id).where(
+            JournalEntry.tenant_id == tenant_id,
+            JournalEntry.reference_type == "insurance_claim_write_off",
+            JournalEntry.reference_id == claim_id))
+    return Decimal(total or 0)
+
+
+async def write_off_claim(db: AsyncSession, tenant_id: uuid.UUID, claim_id: uuid.UUID,
+                          payload: dict[str, Any], device_id: str) -> dict[str, Any]:
+    """Write off an uncollectible claim balance with an explicit ledger posting.
+
+    The claim stays in its own state machine; only the uncollected remainder
+    (claim amount minus settlements minus prior write-offs) can be written off.
+    """
+    claim = await db.scalar(select(InsuranceClaim).where(
+        InsuranceClaim.id == claim_id, InsuranceClaim.tenant_id == tenant_id).with_for_update())
+    if not claim:
+        raise ValueError("insurance claim not found")
+    reason = str(payload.get("reason") or "").strip()
+    if len(reason) < 2:
+        raise ValueError("a reason is required to write off a claim")
+    amount = money(payload.get("amount"))
+    if amount <= 0:
+        raise ValueError("write-off amount must be positive")
+    written_off = await _claim_written_off_total(db, tenant_id, claim.id)
+    writeoffable = Decimal(claim.amount) - Decimal(claim.settled_amount or 0) - written_off
+    if amount > writeoffable:
+        raise ValueError("write-off exceeds the uncollected claim balance")
+    expense = await account(db, tenant_id, "5900", "Insurance claim write-offs", "expense")
+    receivable = await account(db, tenant_id, "1100", "Patient receivables", "asset")
+    journal = JournalEntry(
+        tenant_id=tenant_id, reference_type="insurance_claim_write_off",
+        reference_id=claim.id,
+        description=f"Claim write-off {claim.insurer_name}: {reason}"[:240])
+    db.add(journal)
+    await db.flush()
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=expense.id,
+                       debit=amount, credit=0))
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=receivable.id,
+                       debit=0, credit=amount))
+    await audit(db, tenant_id, "insurance_claim.write_off", "insurance_claim", str(claim.id), {
+        "amount": str(amount), "reason": reason, "journal_entry_id": str(journal.id),
+        "cumulative_written_off": str(written_off + amount),
+    }, device_id)
+    return {"claim": claim, "written_off_amount": amount,
+            "total_written_off": written_off + amount}
 
 
 async def update_prescription_status(db: AsyncSession, tenant_id: uuid.UUID,
@@ -470,4 +550,67 @@ async def pay_pharmacy_invoice(db: AsyncSession, tenant_id: uuid.UUID, invoice_i
             db, tenant_id, invoice_kind="pharmacy", invoice_id=invoice.id,
             device_id=device_id,
         )
+    return invoice
+
+
+async def void_pharmacy_invoice(db: AsyncSession, tenant_id: uuid.UUID, invoice_id: uuid.UUID,
+                                reason: str, device_id: str) -> PharmacyInvoice:
+    """Void an unpaid pharmacy invoice with a mirrored reversal journal (M6).
+
+    Dispensed stock is a dispense-workflow concern; this reverses only the
+    invoice's revenue and receivable. An invoice attached to a live insurance
+    claim must stay: reject the claim first so settlement cannot chase a void
+    document.
+    """
+    invoice = await db.scalar(select(PharmacyInvoice).where(
+        PharmacyInvoice.id == invoice_id, PharmacyInvoice.tenant_id == tenant_id).with_for_update())
+    if not invoice or invoice.status == "voided":
+        raise ValueError("pharmacy invoice not found")
+    if Decimal(invoice.paid_amount or 0) > 0:
+        raise ValueError("a paid or partially paid invoice cannot be voided; "
+                         "refund it through the payment workflow")
+    if not reason or not reason.strip():
+        raise ValueError("a reason is required to void an invoice")
+    if invoice.claim_id:
+        claim = await db.get(InsuranceClaim, invoice.claim_id)
+        if claim and claim.status in {"submitted", "approved"}:
+            raise ValueError("reject the insurance claim before voiding this invoice")
+    ledger = await db.scalar(select(Receivable).where(
+        Receivable.tenant_id == tenant_id, Receivable.source_type == "pharmacy_invoice",
+        Receivable.source_id == invoice.id).with_for_update())
+    original = None
+    if ledger and ledger.source_journal_entry_id:
+        original = await db.scalar(select(JournalEntry).where(
+            JournalEntry.id == ledger.source_journal_entry_id,
+            JournalEntry.tenant_id == tenant_id).with_for_update())
+    if not original:
+        original = await db.scalar(select(JournalEntry).where(
+            JournalEntry.tenant_id == tenant_id, JournalEntry.reference_type == "pharmacy_invoice",
+            JournalEntry.reference_id == invoice.id).with_for_update())
+    if not original:
+        raise ValueError("the recognition journal for this invoice is missing")
+    if original.reversed_by_id:
+        raise ValueError("this invoice has already been voided")
+    lines = (await db.scalars(select(JournalLine).where(
+        JournalLine.journal_entry_id == original.id))).all()
+    if not lines:
+        raise ValueError("the recognition journal has no lines to reverse")
+    reversal = JournalEntry(tenant_id=tenant_id, reference_type="pharmacy_invoice_void",
+                            reference_id=invoice.id,
+                            description=f"Void invoice: {invoice.description}"[:240],
+                            posted=True, posted_at=datetime.now(timezone.utc),
+                            approval_status="approved", reversal_of_id=original.id,
+                            reversal_reason=reason.strip())
+    db.add(reversal)
+    await db.flush()
+    for line in lines:
+        db.add(JournalLine(journal_entry_id=reversal.id, account_id=line.account_id,
+                           debit=line.credit, credit=line.debit))
+    original.reversed_by_id = reversal.id
+    original.reversal_reason = reason.strip()
+    invoice.status = "voided"
+    if ledger:
+        ledger.status = "voided"
+    await audit(db, tenant_id, "pharmacy_invoice.voided", "pharmacy_invoice", str(invoice.id),
+                {"reversal_journal_id": str(reversal.id)}, device_id, reason=reason.strip())
     return invoice
