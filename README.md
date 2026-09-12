@@ -77,6 +77,13 @@ alembic upgrade head
 
 Set `AUTO_CREATE_SCHEMA=false` in production. The development default remains enabled for a fresh local SQLite database, but production schema changes must be applied through Alembic before deploying the application.
 
+For a new PostgreSQL database, `alembic upgrade head` installs the checked-in
+`0103` schema baseline before applying later revisions. It does not build the
+schema from live ORM metadata or stamp an empty database at head. Existing
+versioned databases continue from their recorded revision. Do not use
+`alembic stamp` to adopt a database that already contains application tables;
+restore its migration history or migrate it through a reviewed recovery plan.
+
 Create future revisions with:
 
 ```bash

@@ -10,7 +10,9 @@ x-api-environment: &api-environment
   MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?set a Fernet key}
   TENANT_SECRET_ENCRYPTION_KEY: ${TENANT_SECRET_ENCRYPTION_KEY:?set a distinct Fernet key}
   METRICS_TOKEN: ${METRICS_TOKEN:?set a long random metrics token}
-  ALLOWED_HOSTS: ${ALLOWED_HOSTS:?set the API hostname}
+  # The in-network readiness probe uses the Docker service name as its Host.
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:?set the API hostname},api
+  REFRESH_COOKIE_PATH: /edge-api/api/v1/auth
   CORS_ORIGINS: ${CORS_ORIGINS:?set explicit HTTPS browser origins}
   RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
   AUTH_RATE_LIMIT_PER_MINUTE: ${AUTH_RATE_LIMIT_PER_MINUTE:-10}
@@ -22,6 +24,8 @@ x-api-environment: &api-environment
   LICENSE_PAYMENT_CANCEL_URL: ${LICENSE_PAYMENT_CANCEL_URL:?set an HTTPS URL}
   PATIENT_PORTAL_ACTIVATION_URL: ${PATIENT_PORTAL_ACTIVATION_URL:?set an HTTPS URL}
   PATIENT_PORTAL_PAYMENT_SUCCESS_URL: ${PATIENT_PORTAL_PAYMENT_SUCCESS_URL:?set an HTTPS URL}
+  PASSWORD_RESET_URL: ${PASSWORD_RESET_URL:?set an HTTPS URL}
+  EMAIL_VERIFICATION_URL: ${EMAIL_VERIFICATION_URL:?set an HTTPS URL}
   PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:-}
   STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
   STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
@@ -48,7 +52,7 @@ services:
     environment: *api-environment
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://api:8000/health/ready')"]
       interval: 15s
       timeout: 5s
       retries: 8

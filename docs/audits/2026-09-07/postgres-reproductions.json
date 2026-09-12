@@ -1,0 +1,8 @@
+{
+  "concurrent_receipts": {
+    "movement_total": "15.000",
+    "balance": "13.000"
+  },
+  "retention_delete": "<class 'asyncpg.exceptions.ForeignKeyViolationError'>: update or delete on table \"audit_events\" violates foreign key constraint \"sync_outbox_event_id_fkey\" on table \"sync_outbox\"",
+  "outbox_second_pull": "unsupported operand type(s) for &: 'bool' and 'BinaryExpression'"
+}

@@ -2,14 +2,24 @@ import uuid
 from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import authorize
 from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
+from app.models.accounting import JournalEntry
 from app.models.catalog import Product
-from app.models.inventory import InventoryWriteOff, ProductBatch, StockBalance
+from app.models.inventory import (
+    InventoryWriteOff,
+    ProductBatch,
+    StockBalance,
+    StockCount,
+    StockCountLine,
+    StockTransfer,
+    StockTransferLine,
+)
+from app.models.organization import Branch
 from app.schemas.inventory import (
     BulkInventoryReceive,
     InventoryReceive,
@@ -35,16 +45,27 @@ router = APIRouter(prefix="/inventory", tags=["inventory"])
 
 
 @router.get("/balances/{branch_id}")
-async def balances(branch_id: uuid.UUID, actor: CurrentActor = Depends(current_actor),
+async def balances(branch_id: uuid.UUID, query: str | None = None, limit: int | None = None,
+                   actor: CurrentActor = Depends(current_actor),
                    db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "inventory.read", resource={"branch_id": str(branch_id)})
     assert_branch_access(actor, branch_id)
-    rows = (await db.execute(select(Product, StockBalance).join(
+    # Optional search and a capped limit keep this screen and its pickers
+    # usable on large catalogues (D4 remediation); omit limit for the legacy
+    # full listing.
+    filters = [Product.tenant_id == actor.tenant_id, Product.active.is_(True)]
+    if query and query.strip():
+        term = f"%{query.strip()}%"
+        filters.append(or_(Product.name.ilike(term), Product.sku.ilike(term),
+                           Product.barcode.ilike(term)))
+    statement = select(Product, StockBalance).join(
         StockBalance, and_(StockBalance.product_id == Product.id,
                            StockBalance.tenant_id == actor.tenant_id,
                            StockBalance.branch_id == branch_id)).where(
-            Product.tenant_id == actor.tenant_id, Product.active.is_(True)
-        ).order_by(Product.name))).all()
+        *filters).order_by(Product.name)
+    if limit is not None:
+        statement = statement.limit(max(1, min(limit, 1000)))
+    rows = (await db.execute(statement)).all()
     # Imported catalogue references have no stock balance and do not belong on
     # an inventory screen. A zero balance here means stock once existed at the
     # branch and has subsequently run out.
@@ -181,6 +202,40 @@ async def transfer(data: InventoryTransfer, actor: CurrentActor = Depends(curren
     return result
 
 
+@router.get("/transfers")
+async def list_transfers(branch_id: uuid.UUID | None = None, limit: int = 50,
+                         actor: CurrentActor = Depends(current_actor),
+                         db: AsyncSession = Depends(get_db)):
+    """Recent inter-branch transfers with their lines, so movements stay
+    traceable after posting (D2 remediation)."""
+    await authorize(db, actor, "inventory.read",
+                    resource={"branch_id": str(branch_id)} if branch_id else None)
+    if branch_id:
+        assert_branch_access(actor, branch_id)
+    statement = select(StockTransfer).where(StockTransfer.tenant_id == actor.tenant_id)
+    if branch_id:
+        statement = statement.where(or_(StockTransfer.source_branch_id == branch_id,
+                                        StockTransfer.destination_branch_id == branch_id))
+    transfers = (await db.scalars(
+        statement.order_by(StockTransfer.created_at.desc()).limit(max(1, min(limit, 200))))).all()
+    lines: dict[uuid.UUID, list[dict]] = {}
+    if transfers:
+        line_rows = (await db.execute(select(StockTransferLine, Product).join(
+            Product, Product.id == StockTransferLine.product_id).where(
+            StockTransferLine.transfer_id.in_([transfer.id for transfer in transfers])))).all()
+        for line, product in line_rows:
+            lines.setdefault(line.transfer_id, []).append(
+                {"product_id": str(line.product_id), "stock_code": product.sku,
+                 "name": product.name, "quantity": str(line.quantity),
+                 "batch_number": line.batch_number})
+    return [{"id": str(transfer.id), "status": transfer.status,
+             "reference": transfer.reference,
+             "source_branch_id": str(transfer.source_branch_id),
+             "destination_branch_id": str(transfer.destination_branch_id),
+             "created_at": transfer.created_at.isoformat(),
+             "lines": lines.get(transfer.id, [])} for transfer in transfers]
+
+
 @router.post("/counts")
 async def stock_count(data: StockCountCreate, actor: CurrentActor = Depends(current_actor),
                       db: AsyncSession = Depends(get_db)):
@@ -194,3 +249,56 @@ async def stock_count(data: StockCountCreate, actor: CurrentActor = Depends(curr
                                     branch_ids, payload)
     await db.commit()
     return result
+
+
+@router.get("/counts")
+async def list_counts(branch_id: uuid.UUID | None = None, limit: int = 50,
+                      actor: CurrentActor = Depends(current_actor),
+                      db: AsyncSession = Depends(get_db)):
+    """Recent stock counts with their line counts, so physical verification
+    has a reviewable history (D1 remediation)."""
+    await authorize(db, actor, "inventory.read",
+                    resource={"branch_id": str(branch_id)} if branch_id else None)
+    if branch_id:
+        assert_branch_access(actor, branch_id)
+    statement = select(StockCount, Branch.name).join(
+        Branch, Branch.id == StockCount.branch_id).where(
+        StockCount.tenant_id == actor.tenant_id)
+    if branch_id:
+        statement = statement.where(StockCount.branch_id == branch_id)
+    rows = (await db.execute(
+        statement.order_by(StockCount.created_at.desc()).limit(max(1, min(limit, 200))))).all()
+    line_counts = dict((await db.execute(
+        select(StockCountLine.stock_count_id, func.count()).where(
+            StockCountLine.stock_count_id.in_([count.id for count, _ in rows])
+        ).group_by(StockCountLine.stock_count_id))).all()) if rows else {}
+    return [{"id": str(count.id), "branch_id": str(count.branch_id),
+             "branch_name": branch_name, "status": count.status, "notes": count.notes,
+             "line_count": int(line_counts.get(count.id, 0)),
+             "created_at": count.created_at.isoformat()} for count, branch_name in rows]
+
+
+@router.get("/counts/{count_id}")
+async def get_count(count_id: uuid.UUID, actor: CurrentActor = Depends(current_actor),
+                    db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "inventory.read")
+    count = await db.scalar(select(StockCount).where(
+        StockCount.id == count_id, StockCount.tenant_id == actor.tenant_id))
+    if not count:
+        raise HTTPException(404, "stock count not found")
+    assert_branch_access(actor, count.branch_id)
+    rows = (await db.execute(select(StockCountLine, Product).join(
+        Product, Product.id == StockCountLine.product_id).where(
+        StockCountLine.stock_count_id == count.id).order_by(Product.name))).all()
+    journal_id = await db.scalar(select(JournalEntry.id).where(
+        JournalEntry.tenant_id == actor.tenant_id,
+        JournalEntry.reference_type == "stock_count",
+        JournalEntry.reference_id == count.id))
+    return {"id": str(count.id), "branch_id": str(count.branch_id), "status": count.status,
+            "notes": count.notes, "created_at": count.created_at.isoformat(),
+            "journal_entry_id": str(journal_id) if journal_id else None,
+            "lines": [{"product_id": str(line.product_id), "stock_code": product.sku,
+                       "name": product.name,
+                       "expected_quantity": str(line.expected_quantity),
+                       "counted_quantity": str(line.counted_quantity),
+                       "variance": str(line.variance)} for line, product in rows]}

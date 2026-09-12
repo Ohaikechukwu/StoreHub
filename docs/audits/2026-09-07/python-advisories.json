@@ -1,0 +1,79 @@
+[
+  {
+    "package": "cryptography",
+    "version": "43.0.3",
+    "advisories": [
+      {
+        "id": "PYSEC-2026-35",
+        "aliases": [
+          "CVE-2026-34073",
+          "GHSA-m959-cc7f-wv43"
+        ],
+        "fix_versions": [
+          "46.0.6"
+        ]
+      },
+      {
+        "id": "PYSEC-2026-1284",
+        "aliases": [
+          "CVE-2024-12797",
+          "GHSA-79v4-65xg-pq4g"
+        ],
+        "fix_versions": [
+          "44.0.1"
+        ]
+      },
+      {
+        "id": "PYSEC-2026-2141",
+        "aliases": [
+          "CVE-2026-26007",
+          "GHSA-r6ph-v2qm-q3c2"
+        ],
+        "fix_versions": [
+          "46.0.5"
+        ]
+      },
+      {
+        "id": "PYSEC-2026-3553",
+        "aliases": [
+          "GHSA-jwv3-5hgf-82ww",
+          "CVE-2026-69249"
+        ],
+        "fix_versions": [
+          "49.0.0"
+        ]
+      },
+      {
+        "id": "PYSEC-2026-3554",
+        "aliases": [
+          "GHSA-m2h6-j472-rp4c",
+          "CVE-2026-69248"
+        ],
+        "fix_versions": [
+          "49.0.0"
+        ]
+      },
+      {
+        "id": "GHSA-537c-gmf6-5ccf",
+        "aliases": [],
+        "fix_versions": [
+          "48.0.1"
+        ]
+      }
+    ]
+  },
+  {
+    "package": "ecdsa",
+    "version": "0.19.2",
+    "advisories": [
+      {
+        "id": "PYSEC-2026-1325",
+        "aliases": [
+          "CVE-2024-23342",
+          "GHSA-wj6h-64fc-37mp"
+        ],
+        "fix_versions": []
+      }
+    ]
+  }
+]

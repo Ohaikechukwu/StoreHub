@@ -31,6 +31,7 @@ services:
       ENVIRONMENT: production
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-superstore}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-superstore_local}
       AUTO_CREATE_SCHEMA: "false"
+      REFRESH_COOKIE_PATH: /edge-api/api/v1/auth
       JWT_SECRET: ${LOCAL_JWT_SECRET:?set LOCAL_JWT_SECRET in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       EDGE_MODE: "true"
@@ -45,6 +46,12 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
 
   web:
     image: ${STORE_WEB_IMAGE:-superstore-health-suite-web:local}
