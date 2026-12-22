@@ -1,6 +1,6 @@
-from decimal import Decimal
 import uuid
 from datetime import date
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -16,12 +16,8 @@ class InventoryReceive(BaseModel):
     source_reference: str = Field(min_length=2, max_length=120)
     reason: str = Field(min_length=2, max_length=240)
     receipt_type: Literal["opening_balance", "adjustment", "donation"] = "adjustment"
-
-    @model_validator(mode="after")
-    def expiry_requires_batch(self):
-        if self.expiry_date and not self.batch_number:
-            raise ValueError("batch_number is required when expiry_date is supplied")
-        return self
+    # batch_number is optional everywhere: the service assigns a system batch
+    # number when it is absent, and an expiry date attaches to it.
 
 
 class BulkInventoryReceiveItem(BaseModel):
@@ -31,16 +27,38 @@ class BulkInventoryReceiveItem(BaseModel):
     batch_number: str | None = Field(default=None, max_length=80)
     expiry_date: date | None = None
 
-    @model_validator(mode="after")
-    def expiry_requires_batch(self):
-        if self.expiry_date and not self.batch_number:
-            raise ValueError("batch_number is required when expiry_date is supplied")
-        return self
-
 
 class BulkInventoryReceive(BaseModel):
     branch_id: uuid.UUID
     items: list[BulkInventoryReceiveItem] = Field(min_length=1, max_length=12000)
+    source_reference: str = Field(min_length=2, max_length=120)
+    reason: str = Field(min_length=2, max_length=240)
+
+
+class StockUpsertItem(BaseModel):
+    """One spreadsheet row: receive stock, creating the product if missing.
+
+    An existing product gets a NEW batch at this row's unit cost (existing
+    batches keep their own costs) and optional price updates.
+    """
+    stock_code: str | None = Field(default=None, max_length=80)
+    name: str | None = Field(default=None, max_length=200)
+    quantity: Decimal = Field(gt=0)
+    unit_cost: Decimal = Field(ge=0)
+    selling_price: Decimal | None = Field(default=None, ge=0)
+    batch_number: str | None = Field(default=None, max_length=80)
+    expiry_date: date | None = None
+
+    @model_validator(mode="after")
+    def code_or_name(self):
+        if not (self.stock_code and self.stock_code.strip()) and not (self.name and self.name.strip()):
+            raise ValueError("each row needs a stock code or a product name")
+        return self
+
+
+class StockUpsertRequest(BaseModel):
+    branch_id: uuid.UUID
+    items: list[StockUpsertItem] = Field(min_length=1, max_length=5000)
     source_reference: str = Field(min_length=2, max_length=120)
     reason: str = Field(min_length=2, max_length=240)
 

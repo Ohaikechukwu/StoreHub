@@ -42,6 +42,12 @@ class PlatformTenantSubscriptionUpdate(BaseModel):
     branding_enabled: bool = False
 
 
+class PlatformStockZeroRequest(BaseModel):
+    reason: str = Field(min_length=4, max_length=2000)
+    branch_id: uuid.UUID | None = None
+    product_ids: list[uuid.UUID] | None = Field(default=None, max_length=5000)
+
+
 class PlatformMemberModuleUpdate(BaseModel):
     licensed_modules: list[str] = Field(default_factory=list, max_length=20)
 

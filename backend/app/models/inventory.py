@@ -54,6 +54,24 @@ class StockCountLine(UUIDAuditMixin, Base):
     variance: Mapped[Decimal] = mapped_column(Numeric(14, 3))
 
 
+class StockReset(UUIDAuditMixin, Base):
+    """A platform-initiated reset that zeroes stock balances.
+
+    The document header for a super-admin stock zeroing: movements carry
+    reference_type="stock_reset" / reference_id pointing here, the audit
+    event carries the full before-state, so nothing is silently lost.
+    """
+
+    __tablename__ = "stock_resets"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("branches.id"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="posted")
+    reason: Mapped[str] = mapped_column(Text)
+    requested_by_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    products_affected: Mapped[int] = mapped_column(default=0)
+    total_value: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+
+
 class InventoryWriteOff(UUIDAuditMixin, Base):
     """A permanently posted expired, damaged, or lost stock write-off."""
     __tablename__ = "inventory_write_offs"

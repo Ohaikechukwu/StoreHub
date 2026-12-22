@@ -32,6 +32,14 @@ LEGACY_ENABLED_MODULE_ALIASES = {
 }
 
 
+def _with_inventory_workspace_pair(modules: set[str]) -> set[str]:
+    # Stock and Inventory were consolidated into one workspace (2026-09-12):
+    # a licence or enablement of either now grants the merged surface.
+    if modules & {"inventory", "stock"}:
+        return modules | {"inventory", "stock"}
+    return modules
+
+
 def normalize_enabled_modules(modules: list[str]) -> list[str]:
     normalized: set[str] = set()
     for raw in modules:
@@ -42,7 +50,7 @@ def normalize_enabled_modules(modules: list[str]) -> list[str]:
             # Stock controls were historically part of the Inventory feature.
             if value == "inventory":
                 normalized.add("stock")
-    return sorted(normalized)
+    return sorted(_with_inventory_workspace_pair(normalized))
 
 
 def normalize_licensed_modules(modules: list[str]) -> list[str]:
@@ -67,7 +75,8 @@ async def get_licensed_modules(db: AsyncSession, tenant_id: uuid.UUID) -> list[s
 
     rows = [record for record in records if record.active and _not_expired(record.expires_at)]
     if rows:
-        return normalize_licensed_modules([row.module for row in rows])
+        return sorted(_with_inventory_workspace_pair(
+            set(normalize_licensed_modules([row.module for row in rows]))))
     # Only pre-annual-license tenants have no entitlement records. Once a
     # record exists, an expired or revoked entitlement must stay unavailable.
     if records:

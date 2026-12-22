@@ -10,6 +10,7 @@ from app.db.session import get_db
 from app.models.catalog import Product
 from app.models.purchasing import PurchaseOrder, PurchaseOrderLine, Supplier
 from app.schemas.purchasing import (
+    PurchaseOrderCancel,
     PurchaseOrderCreate,
     PurchaseOrderRollback,
     PurchaseReceive,
@@ -28,6 +29,7 @@ from app.services.local_replication import (
 from app.services.purchasing import (
     add_supplier_invoice_item,
     approve_purchase_order,
+    cancel_purchase_order,
     create_purchase_order,
     create_supplier_invoice_draft,
     generate_supplier_code,
@@ -307,6 +309,28 @@ async def approve_order(order_id: uuid.UUID, actor: CurrentActor = Depends(curre
     if edge_mode_enabled():
         await enqueue_local_command(db, actor.tenant_id, "purchasing.approve", actor.user_id,
                                     branch_ids, {"order_id": str(order_id)})
+    await db.commit()
+    return result
+
+
+@router.post("/orders/{order_id}/cancel")
+async def cancel_order(order_id: uuid.UUID, data: PurchaseOrderCancel,
+                       actor: CurrentActor = Depends(current_actor),
+                       db: AsyncSession = Depends(get_db)):
+    """Withdraw a draft order that will never be received (e.g. a mistaken
+    draft or a stock-upload sheet uploaded twice). Draft-only on purpose."""
+    await authorize(db, actor, "purchasing.approve", request={"order_id": str(order_id)})
+    order = await db.get(PurchaseOrder, order_id)
+    if not order or order.tenant_id != actor.tenant_id:
+        raise HTTPException(404, "purchase order not found")
+    assert_branch_access(actor, order.branch_id)
+    assert_local_branch_scope([str(order.branch_id)])
+    try:
+        result = await cancel_purchase_order(db, actor.tenant_id, order_id,
+                                             data.model_dump(mode="json"), str(actor.user_id))
+    except ValueError as caught:
+        await db.rollback()
+        raise HTTPException(400, str(caught)) from caught
     await db.commit()
     return result
 

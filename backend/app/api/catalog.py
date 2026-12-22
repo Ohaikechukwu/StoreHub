@@ -509,6 +509,7 @@ def product_audit_snapshot(product: Product) -> dict:
         "category": product.category, "generic_name": product.generic_name,
         "strength": product.strength, "dosage_form": product.dosage_form,
         "unit": product.unit, "controlled": product.controlled,
+        "pos_enabled": product.pos_enabled,
         "selling_price": str(product.selling_price), "cost_price": str(product.cost_price),
     }
 
@@ -555,7 +556,7 @@ async def update_product(product_id: uuid.UUID, data: ProductUpdate,
                 reason=data.price_change_reason)
     await db.commit()
     return {"id": str(product.id), "stock_code": product.sku, "name": product.name,
-            "active": product.active}
+            "active": product.active, "pos_enabled": product.pos_enabled}
 
 
 @router.get("/products/{product_id}/price-history")

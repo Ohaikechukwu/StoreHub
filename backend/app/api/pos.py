@@ -29,6 +29,7 @@ from app.schemas.pos import (
     CashPointUpdate,
     CashSessionClose,
     CashSessionOpen,
+    CreditSettle,
     HeldSaleCreate,
     ReceiptVoid,
     SaleCreate,
@@ -47,9 +48,11 @@ from app.services.pos import (
     close_cash_session,
     create_held_sale,
     create_sale,
+    credit_accounts,
     held_sale_details,
     open_cash_session,
     refund_sale,
+    settle_pos_credit,
     void_sale,
     void_sale_return,
 )
@@ -148,10 +151,10 @@ async def cash_session_summaries(
 
     summaries: dict[uuid.UUID, dict] = {}
     for session, point, branch, operator in records:
-        sales = sales_by_session.get(session.id, {"count": 0, "gross": Decimal("0")})
-        refunds = refunds_by_session.get(session.id, {"count": 0, "total": Decimal("0")})
+        sales = sales_by_session.get(session.id, {"count": 0, "gross": Decimal(0)})
+        refunds = refunds_by_session.get(session.id, {"count": 0, "total": Decimal(0)})
         payments = payments_by_session.get(session.id, {})
-        calculated_expected = Decimal(session.opening_cash or 0) + payments.get("cash", Decimal("0")) - refunds["total"]
+        calculated_expected = Decimal(session.opening_cash or 0) + payments.get("cash", Decimal(0)) - refunds["total"]
         expected = Decimal(session.expected_cash) if session.expected_cash is not None else calculated_expected
         closing = Decimal(session.closing_cash) if session.closing_cash is not None else None
         summaries[session.id] = {
@@ -285,6 +288,29 @@ async def create_pos_customer(data: CustomerCreate, actor: CurrentActor = Depend
     return {"id": str(customer.id), "customer_number": customer.customer_number,
             "name": customer.name, "phone": customer.phone, "email": customer.email,
             "active": customer.active}
+
+
+@router.get("/credit/accounts")
+async def list_credit_accounts(actor: CurrentActor = Depends(current_actor),
+                               db: AsyncSession = Depends(get_db)):
+    """Creditors list: POS credit sales grouped per customer with balances."""
+    await authorize(db, actor, "sales.create")
+    return await credit_accounts(db, actor.tenant_id)
+
+
+@router.post("/credit/settle")
+async def settle_credit(data: CreditSettle, actor: CurrentActor = Depends(current_actor),
+                        db: AsyncSession = Depends(get_db)):
+    """Record a repayment against a POS credit sale (full or partial)."""
+    await authorize(db, actor, "sales.create", request=data.model_dump(mode="json"))
+    try:
+        result = await settle_pos_credit(db, actor.tenant_id, data.model_dump(mode="json"),
+                                         actor.user_id, str(actor.user_id))
+    except ValueError as caught:
+        await db.rollback()
+        raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
 
 
 @router.get("/customers/{customer_id}/loyalty")

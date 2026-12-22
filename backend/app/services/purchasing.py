@@ -4,18 +4,20 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import JournalEntry, JournalLine, Payable
 from app.models.catalog import Product, ProductPriceHistory
+from app.models.inventory import ProductBatch
 from app.models.organization import Branch
 from app.models.purchasing import PurchaseOrder, PurchaseOrderLine, Supplier
-from app.services import product_category
+from app.services import product_category as category_register
 from app.services.accounting import account
 from app.services.audit import audit
 from app.services.catalog import supplied_or_generated_sku
 from app.services.common import money
-from app.services.inventory import adjust_stock
+from app.services.inventory import _allocate_batch_numbers, _expiry_date, adjust_stock
 
 
 async def generate_supplier_code(db: AsyncSession, tenant_id: uuid.UUID) -> str:
@@ -100,6 +102,17 @@ async def create_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, payload:
         line_kwargs = {"purchase_order_id": order.id, "product_id": product_id,
                        "ordered_quantity": quantity, "unit_cost": unit_cost,
                        "received_quantity": 0}
+        # Optional line detail carried from the source document (stock-upload
+        # sheets, offline payloads): the sheet's selling price stays pending on
+        # the line and becomes the POS price only at receipt.
+        if raw.get("selling_price") is not None:
+            line_kwargs["selling_price"] = money(raw["selling_price"])
+        if raw.get("batch_number") and str(raw["batch_number"]).strip():
+            line_kwargs["batch_number"] = str(raw["batch_number"]).strip()
+        raw_expiry = raw.get("expiry_date")
+        if raw_expiry:
+            line_kwargs["expiry_date"] = (raw_expiry if isinstance(raw_expiry, date)
+                                          else date.fromisoformat(str(raw_expiry)))
         if raw.get("purchase_order_line_id"):
             line_kwargs["id"] = uuid.UUID(str(raw["purchase_order_line_id"]))
         db.add(PurchaseOrderLine(**line_kwargs))
@@ -110,6 +123,206 @@ async def create_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, payload:
     }, device_id)
     return {"purchase_order_id": str(order.id), "order_number": order.order_number,
             "status": order.status, "subtotal": str(subtotal)}
+
+
+STOCK_UPLOAD_SUPPLIER_CODE = "UPLOAD"
+
+
+async def stock_upload_supplier(db: AsyncSession, tenant_id: uuid.UUID) -> Supplier:
+    """One canonical per-tenant supplier for spreadsheet stock uploads.
+
+    Upload sheets rarely name a supplier, but a purchase order needs one for
+    review, receipt, and the payable that receipt creates. Landing those rows
+    here keeps creditors and per-supplier reporting ordinary rows — never
+    special cases (same pattern as the walk-in POS credit customer).
+    """
+    existing = await db.scalar(select(Supplier).where(
+        Supplier.tenant_id == tenant_id, Supplier.code == STOCK_UPLOAD_SUPPLIER_CODE))
+    if existing:
+        return existing
+    try:
+        async with db.begin_nested():
+            supplier = Supplier(tenant_id=tenant_id, code=STOCK_UPLOAD_SUPPLIER_CODE,
+                                name="Stock upload", active=True)
+            db.add(supplier)
+            await db.flush()
+    except IntegrityError:
+        existing = await db.scalar(select(Supplier).where(
+            Supplier.tenant_id == tenant_id, Supplier.code == STOCK_UPLOAD_SUPPLIER_CODE))
+        if not existing:
+            raise
+        return existing
+    await audit(db, tenant_id, "supplier.stock_upload_ensured", "supplier", str(supplier.id),
+                {"code": STOCK_UPLOAD_SUPPLIER_CODE}, "system:stock-upload")
+    return supplier
+
+
+async def create_stock_upload_order(db: AsyncSession, tenant_id: uuid.UUID,
+                                    payload: dict[str, Any], user_id: uuid.UUID,
+                                    device_id: str, can_create_products: bool) -> dict[str, Any]:
+    """Spreadsheet upsert: build the catalogue and one draft PO — never stock.
+
+    The sheet creates missing products and lands every row on a draft purchase
+    order for the canonical "Stock upload" supplier, so the upload shows up in
+    purchasing history exactly like any other order. Stock batches, price
+    activation, and the payable exist only once that order is reviewed,
+    approved, and received through the ordinary GRN path. Validation is
+    all-or-nothing: any bad row aborts the whole upload before anything is
+    written.
+    """
+    branch_id = uuid.UUID(str(payload["branch_id"]))
+    source_reference = str(payload.get("source_reference") or "").strip()
+    reason = str(payload.get("reason") or "").strip()
+    items = payload.get("items") or []
+    if len(source_reference) < 2 or len(reason) < 2:
+        raise ValueError("a stock upload requires a source reference and reason")
+    if not items:
+        raise ValueError("a stock upload requires at least one line")
+    if await db.scalar(select(Branch.id).where(
+        Branch.id == branch_id, Branch.tenant_id == tenant_id, Branch.active.is_(True)).limit(1)
+    ) is None:
+        raise ValueError("active branch not found")
+    # Same sheet + same stated reason ⇒ same order. A re-upload must be a
+    # deliberate correction (change the reason), never a silent duplicate.
+    upload_marker = f"Stock upload {source_reference}: {reason}"
+    if await db.scalar(select(PurchaseOrder.id).where(
+        PurchaseOrder.tenant_id == tenant_id, PurchaseOrder.notes == upload_marker,
+    ).limit(1)):
+        raise ValueError("a stock upload with this source reference has already been posted")
+
+    codes = {str(item["stock_code"]).strip().upper() for item in items
+             if item.get("stock_code") and str(item["stock_code"]).strip()}
+    products_by_code: dict[str, Product] = {}
+    inactive_codes: set[str] = set()
+    if codes:
+        for product in (await db.scalars(select(Product).where(
+            Product.tenant_id == tenant_id, Product.sku.in_(codes)))).all():
+            if product.active:
+                products_by_code[product.sku] = product
+            else:
+                inactive_codes.add(product.sku)
+
+    # Collect every row error up front: a partial upload that half-creates a
+    # catalogue is worse than one that refuses to start.
+    row_errors: list[str] = []
+    for position, item in enumerate(items, start=1):
+        label = str(item.get("stock_code") or item.get("name") or f"row {position}").strip()
+        code = str(item.get("stock_code") or "").strip().upper()
+        if code in inactive_codes:
+            row_errors.append(f"row {position} ({label}): product exists but is inactive")
+            continue
+        if code not in products_by_code:
+            if not str(item.get("name") or "").strip():
+                row_errors.append(f"row {position} ({label}): unknown stock code; add a product name to create it")
+            elif not can_create_products:
+                row_errors.append(f"row {position} ({label}): creating a product requires the catalogue product permission")
+        expiry = _expiry_date(item.get("expiry_date"))
+        if expiry and expiry < date.today():
+            row_errors.append(f"row {position} ({label}): cannot receive already-expired stock")
+    seen_codes: set[str] = set()
+    seen_new_names: set[str] = set()
+    for position, item in enumerate(items, start=1):
+        code = str(item.get("stock_code") or "").strip().upper()
+        if code:
+            if code in seen_codes:
+                row_errors.append(f"row {position}: stock code {code} appears more than once")
+            seen_codes.add(code)
+        else:
+            name_key = str(item.get("name") or "").strip().lower()
+            if name_key in seen_new_names:
+                row_errors.append(f"row {position}: product name appears more than once")
+            seen_new_names.add(name_key)
+    if row_errors:
+        raise ValueError("; ".join(row_errors[:8]) + ("; …" if len(row_errors) > 8 else ""))
+
+    # Sheet batch numbers must not collide with batches already on the shelf:
+    # receiving would otherwise reuse (and misprice) an existing batch.
+    supplied_batches = {str(item["batch_number"]).strip() for item in items
+                        if item.get("batch_number") and str(item["batch_number"]).strip()}
+    if supplied_batches:
+        taken = {batch for batch in (await db.scalars(select(ProductBatch.batch_number).where(
+            ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == branch_id,
+            ProductBatch.batch_number.in_(supplied_batches)))).all()}
+        if taken:
+            raise ValueError("batch number already in use: " + ", ".join(sorted(taken)[:8]))
+
+    supplier = await stock_upload_supplier(db, tenant_id)
+    created_products: list[str] = []
+    resolved: list[Product] = []
+    for item in items:
+        code = str(item.get("stock_code") or "").strip().upper()
+        product = products_by_code.get(code) if code else None
+        if product is None:
+            name = str(item["name"]).strip()
+            sku = supplied_or_generated_sku(code or None, name)
+            if await db.scalar(select(Product.id).where(
+                Product.tenant_id == tenant_id, Product.sku == sku).limit(1)):
+                raise ValueError(f"product code {sku} already exists but is not active; reactivate it instead")
+            category = await category_register.get_or_create_category(db, tenant_id, "store")
+            # The sheet records intent, not availability: the product is created
+            # unsellable and becomes POS-available only when its PO is received.
+            product = Product(tenant_id=tenant_id, sku=sku, name=name,
+                              selling_price=money(item.get("selling_price") or 0),
+                              cost_price=money(item.get("unit_cost") or 0),
+                              category=category.name, service_area="store", unit="unit",
+                              pos_enabled=False)
+            db.add(product)
+            await db.flush()
+            db.add(ProductPriceHistory(tenant_id=tenant_id, product_id=product.id,
+                                       selling_price=product.selling_price,
+                                       cost_price=product.cost_price,
+                                       reason=f"Stock upload: {source_reference}",
+                                       source_type="stock_upload", changed_by_user_id=user_id))
+            created_products.append(sku)
+        resolved.append(product)
+
+    lines = [{
+        "product_id": str(product.id),
+        "quantity": str(item["quantity"]),
+        "unit_cost": str(item["unit_cost"]),
+        "selling_price": item.get("selling_price"),
+        "batch_number": item.get("batch_number"),
+        "expiry_date": item.get("expiry_date"),
+    } for item, product in zip(items, resolved)]
+    result = await create_purchase_order(db, tenant_id, {
+        "branch_id": str(branch_id), "supplier_id": str(supplier.id),
+        "notes": upload_marker, "lines": lines,
+    }, device_id)
+    await audit(db, tenant_id, "stock.upload_order_created", "stock_upload",
+                result["purchase_order_id"], {
+        "branch_id": str(branch_id), "line_count": len(items),
+        "total_quantity": str(sum(Decimal(str(item["quantity"])) for item in items)),
+        "total_value": str(sum(money(Decimal(str(item["quantity"])) * Decimal(str(item["unit_cost"])))
+                               for item in items)),
+        "created_products": created_products,
+        "source_reference": source_reference, "reason": reason,
+        "supplier_id": str(supplier.id),
+    }, device_id)
+    return {**result, "created_products": created_products, "line_count": len(items),
+            "supplier_id": str(supplier.id)}
+
+
+async def cancel_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID,
+                                payload: dict[str, Any], device_id: str) -> dict[str, str]:
+    """Cancel a draft purchase order that will never be received.
+
+    Draft-only by design: once a PO carries stock receipts or a posted invoice
+    it is a financial record, and corrections belong to reversal workflows.
+    Cancelling keeps the order visible in history (labelled, not deleted) and
+    clears it from the dashboard's stale-order queue.
+    """
+    order = await db.scalar(select(PurchaseOrder).where(
+        PurchaseOrder.id == order_id, PurchaseOrder.tenant_id == tenant_id).with_for_update())
+    if not order:
+        raise ValueError("purchase order not found")
+    if order.status != "draft":
+        raise ValueError(f"only draft purchase orders can be cancelled; this one is {order.status}")
+    reason = str(payload.get("reason") or "").strip() or None
+    order.status = "cancelled"
+    await audit(db, tenant_id, "purchase_order.cancelled", "purchase_order", str(order.id),
+                {"order_number": order.order_number, "status": "cancelled"}, device_id,
+                reason=reason)
+    return {"purchase_order_id": str(order.id), "status": "cancelled"}
 
 
 async def update_supplier(db: AsyncSession, tenant_id: uuid.UUID, supplier_id: uuid.UUID,
@@ -282,7 +495,7 @@ async def add_supplier_invoice_item(db: AsyncSession, tenant_id: uuid.UUID, orde
         # Inline invoice creation joins the tenant's category register like
         # every other product path, so the dropdown vocabulary stays the one
         # source of truth (an invoice line must never mint a divergent name).
-        category = await product_category.get_or_create_category(
+        category = await category_register.get_or_create_category(
             db, tenant_id, (payload.get("category") or "general").strip() or "general")
         product_kwargs = {
             "tenant_id": tenant_id,
@@ -530,22 +743,30 @@ async def receive_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_i
         PurchaseOrderLine.purchase_order_id == order.id))).all()
     by_id = {str(line.id): line for line in lines}
     received_total = Decimal(0)
+    # Batch numbers are system-assigned: every receipt line without one gets a
+    # GRN- number so PO stock never lands unbatched. Supplied numbers (offline
+    # payloads / API clients) are honoured.
+    generated_batches = iter(await _allocate_batch_numbers(
+        db, tenant_id, order.branch_id, "GRN",
+        sum(1 for raw in payload.get("lines", [])
+            if not (raw.get("batch_number") and str(raw["batch_number"]).strip()))))
     for raw in payload.get("lines", []):
         line = by_id.get(str(raw["line_id"]))
         quantity = Decimal(str(raw["quantity"]))
         if not line or quantity <= 0 or line.received_quantity + quantity > line.ordered_quantity:
             raise ValueError("received quantity exceeds outstanding purchase order quantity")
-        if raw.get("expiry_date") and not raw.get("batch_number"):
-            raise ValueError("batch number is required when an expiry date is supplied")
         if raw.get("expiry_date"):
             received_expiry = raw["expiry_date"]
             received_expiry = received_expiry if isinstance(received_expiry, date) else date.fromisoformat(str(received_expiry))
             if received_expiry < date.today():
                 raise ValueError("cannot receive already-expired stock")
+        batch_number = (str(raw["batch_number"]).strip()
+                        if raw.get("batch_number") and str(raw["batch_number"]).strip()
+                        else next(generated_batches))
         await adjust_stock(db, tenant_id, {
             "branch_id": str(order.branch_id), "product_id": str(line.product_id),
             "quantity": str(quantity), "movement_type": "purchase_receive",
-            "batch_number": raw.get("batch_number"), "expiry_date": raw.get("expiry_date"),
+            "batch_number": batch_number, "expiry_date": raw.get("expiry_date"),
             "unit_cost": str(line.unit_cost), "reason": order.order_number,
         }, device_id, "purchase_order", order.id)
         product = await db.scalar(select(Product).where(

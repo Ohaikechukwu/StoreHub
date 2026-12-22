@@ -15,7 +15,9 @@ from app.services.audit_presentation import describe_audit_events
 from app.models.edge import StoreNode
 from app.services.store_node_readiness import offline_node_readiness
 from app.models.licensing import AdminSystemLicense, LicensePayment, LicensePlan, TenantModuleLicense
-from app.models.organization import Tenant, TenantSettings
+from app.models.organization import Branch, Tenant, TenantSettings
+from app.models.inventory import ProductBatch, StockBalance
+from app.models.catalog import Product
 from app.models.sales import CashPoint
 from app.models.user import TenantMembership, User
 from app.schemas.platform import (
@@ -23,6 +25,7 @@ from app.schemas.platform import (
     LicensePlanCreate,
     LicensePlanUpdate,
     PlatformMemberModuleUpdate,
+    PlatformStockZeroRequest,
     PlatformTenantCreate,
     PlatformTenantLicenseUpdate,
     PlatformTenantOperatingModeUpdate,
@@ -30,6 +33,7 @@ from app.schemas.platform import (
     PlatformTenantSubscriptionUpdate,
 )
 from app.services.audit import audit
+from app.services.inventory import reset_stock_to_zero
 
 router = APIRouter(prefix="/platform", tags=["platform administration"])
 
@@ -409,6 +413,78 @@ async def update_tenant_status(
                 str(tenant.id), {"active": data.active}, str(actor.user_id))
     await db.commit()
     return {"id": str(tenant.id), "active": tenant.active}
+
+
+@router.get("/tenants/{tenant_id}/stock/summary")
+async def tenant_stock_summary(
+    tenant_id: uuid.UUID,
+    branch_id: uuid.UUID | None = None,
+    actor: CurrentActor = Depends(require_platform_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Non-zero stock balances of a tenant, for the platform stock-zero dialog."""
+    tenant = await db.get(Tenant, tenant_id)
+    if not tenant:
+        raise HTTPException(404, "tenant not found")
+    filters = [StockBalance.tenant_id == tenant_id, StockBalance.quantity != 0]
+    if branch_id:
+        filters.append(StockBalance.branch_id == branch_id)
+    rows = (await db.execute(
+        select(StockBalance, Product, Branch)
+        .join(Product, Product.id == StockBalance.product_id)
+        .join(Branch, Branch.id == StockBalance.branch_id)
+        .where(*filters)
+        .order_by(Branch.name, Product.name)
+    )).all()
+    return {
+        # The dialog needs the slug for its typed confirmation even when it is
+        # opened from inside a tenant workspace, where only the id is known.
+        "tenant": {"id": str(tenant.id), "name": tenant.name, "slug": tenant.slug},
+        "items": [
+            {
+                "product_id": str(balance.product_id),
+                "sku": product.sku,
+                "name": product.name,
+                "branch_id": str(balance.branch_id),
+                "branch_name": branch.name,
+                "quantity": str(balance.quantity),
+            }
+            for balance, product, branch in rows
+        ],
+    }
+
+
+@router.post("/tenants/{tenant_id}/stock/zero")
+async def zero_tenant_stock(
+    tenant_id: uuid.UUID,
+    data: PlatformStockZeroRequest,
+    actor: CurrentActor = Depends(require_platform_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Zero a tenant's stock (all branches, or scoped) as a platform super admin.
+
+    Every depletion is written as a stock_reset movement through the normal
+    ledger path and the audit event snapshots the complete before-state, so
+    the action is fully reconstructable afterwards.
+    """
+    tenant = await db.get(Tenant, tenant_id)
+    if not tenant:
+        raise HTTPException(404, "tenant not found")
+    try:
+        result = await reset_stock_to_zero(db, tenant_id, {
+            "reason": data.reason,
+            "branch_id": data.branch_id,
+            "product_ids": data.product_ids,
+        }, actor.user_id, str(actor.user_id))
+    except ValueError as caught:
+        await db.rollback()
+        raise HTTPException(400, str(caught)) from caught
+    await audit(db, actor.tenant_id, "platform.tenant_stock_zero_requested", "tenant",
+                str(tenant.id), {**result, "reason": data.reason,
+                                 "branch_id": str(data.branch_id) if data.branch_id else None},
+                str(actor.user_id))
+    await db.commit()
+    return result
 
 
 @router.patch("/tenants/{tenant_id}/operating-mode")

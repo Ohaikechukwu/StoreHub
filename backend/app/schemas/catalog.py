@@ -131,6 +131,9 @@ class ProductUpdate(BaseModel):
     reorder_max: int | None = Field(default=None, ge=0)
     controlled: bool | None = None
     active: bool | None = None
+    # Manual override for POS sellability: normally granted by a PO receipt
+    # or granted at stock-upload time, but staff may toggle it here.
+    pos_enabled: bool | None = None
     price_change_reason: str | None = Field(default=None, max_length=240)
 
     @field_validator("service_area")

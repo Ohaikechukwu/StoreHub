@@ -7,7 +7,13 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.accounting import Account, JournalEntry, JournalLine, Receivable
+from app.models.accounting import (
+    Account,
+    JournalEntry,
+    JournalLine,
+    LedgerSettlement,
+    Receivable,
+)
 from app.models.catalog import Product
 from app.models.inventory import StockBalance, StockMovement
 from app.models.organization import Branch
@@ -23,12 +29,17 @@ from app.models.sales import (
     SaleReturnLine,
 )
 from app.models.store import Customer, TaxRate
-from app.services.accounting import account
+from app.models.user import User
+from app.services.accounting import account, settle_receivable
 from app.services.audit import audit
 from app.services.common import money
 from app.services.inventory import LOW_STOCK_QUANTITY, adjust_stock, allocate_stock_batches
-from app.services.store import (award_sale_loyalty, loyalty_redemption_discount,
-                                redeem_sale_loyalty, reverse_sale_loyalty)
+from app.services.store import (
+    award_sale_loyalty,
+    loyalty_redemption_discount,
+    redeem_sale_loyalty,
+    reverse_sale_loyalty,
+)
 
 FRACTIONAL_UNITS = frozenset({
     "g", "gram", "grams", "kg", "kilogram", "kilograms", "l", "litre", "litres",
@@ -43,6 +54,35 @@ TENDER_ACCOUNTS = {
     "mobile_money": ("1030", "Mobile money clearing", "asset"),
     "credit": ("1100", "Accounts receivable", "asset"),
 }
+
+WALKIN_CUSTOMER_NUMBER = "WALKIN"
+
+
+async def unknown_customer(db: AsyncSession, tenant_id: uuid.UUID) -> Customer:
+    """One canonical per-tenant bucket for walk-in credit sales.
+
+    Credit without a named buyer lands here so the creditors list, refunds,
+    and per-customer reporting stay ordinary rows — never special cases.
+    """
+    existing = await db.scalar(select(Customer).where(
+        Customer.tenant_id == tenant_id, Customer.customer_number == WALKIN_CUSTOMER_NUMBER))
+    if existing:
+        return existing
+    try:
+        async with db.begin_nested():
+            customer = Customer(tenant_id=tenant_id, customer_number=WALKIN_CUSTOMER_NUMBER,
+                                name="Unknown customer", active=True)
+            db.add(customer)
+            await db.flush()
+    except IntegrityError:
+        existing = await db.scalar(select(Customer).where(
+            Customer.tenant_id == tenant_id, Customer.customer_number == WALKIN_CUSTOMER_NUMBER))
+        if not existing:
+            raise
+        return existing
+    await audit(db, tenant_id, "customer.walkin_ensured", "customer", str(customer.id),
+                {"customer_number": WALKIN_CUSTOMER_NUMBER}, "system:walkin-credit")
+    return customer
 
 
 async def tender_account(db: AsyncSession, tenant_id: uuid.UUID, method: str):
@@ -78,7 +118,7 @@ def _refund_allocations(sale: Sale, quantities_prices: list[tuple[Decimal, Decim
         gross = money(quantity * unit_price)
         discount_share = money(discount * gross / subtotal) if subtotal else Decimal("0.00")
         net = gross - discount_share
-        tax = money(net * tax_rate / Decimal("100"))
+        tax = money(net * tax_rate / Decimal(100))
         parts.append((net, tax))
     return parts
 
@@ -146,15 +186,15 @@ async def _restore_sale_line_stock(db: AsyncSession, tenant_id: uuid.UUID, branc
         for movement in await _movement_allocations(db, "sale_return_line", return_line.id):
             if Decimal(movement.quantity or 0) > 0:
                 restored_by_batch[movement.batch_number] = restored_by_batch.get(
-                    movement.batch_number, Decimal("0")) + Decimal(movement.quantity)
+                    movement.batch_number, Decimal(0)) + Decimal(movement.quantity)
 
     remaining = quantity
-    restored_cost = Decimal("0")
+    restored_cost = Decimal(0)
     for movement in source:
         if remaining <= 0:
             break
         original = -Decimal(movement.quantity)
-        available = max(Decimal("0"), original - restored_by_batch.get(movement.batch_number, Decimal("0")))
+        available = max(Decimal(0), original - restored_by_batch.get(movement.batch_number, Decimal(0)))
         portion = min(remaining, available)
         if not portion:
             continue
@@ -165,7 +205,7 @@ async def _restore_sale_line_stock(db: AsyncSession, tenant_id: uuid.UUID, branc
             "unit_cost": str(cost), "movement_type": reference_type, "reason": reason,
         }, device_id, reference_type, reference_id)
         restored_by_batch[movement.batch_number] = restored_by_batch.get(
-            movement.batch_number, Decimal("0")) + portion
+            movement.batch_number, Decimal(0)) + portion
         restored_cost += portion * cost
         remaining -= portion
     if remaining:
@@ -198,13 +238,13 @@ async def _cash_session_totals(db: AsyncSession, tenant_id: uuid.UUID,
     payments_by_method: dict[str, Decimal] = {}
     for payment in payments:
         payments_by_method[payment.method] = (
-            payments_by_method.get(payment.method, Decimal("0")) + Decimal(payment.amount))
+            payments_by_method.get(payment.method, Decimal(0)) + Decimal(payment.amount))
     refunds = (await db.scalars(select(SaleReturn).where(
         SaleReturn.tenant_id == tenant_id, SaleReturn.cash_session_id == session.id,
         SaleReturn.refund_method == "cash", SaleReturn.status == "posted"))).all()
-    gross_sales = sum((Decimal(sale.total) for sale in sales), Decimal("0"))
-    refund_total = sum((Decimal(refund.total) for refund in refunds), Decimal("0"))
-    expected = Decimal(session.opening_cash or 0) + payments_by_method.get("cash", Decimal("0")) - refund_total
+    gross_sales = sum((Decimal(sale.total) for sale in sales), Decimal(0))
+    refund_total = sum((Decimal(refund.total) for refund in refunds), Decimal(0))
+    expected = Decimal(session.opening_cash or 0) + payments_by_method.get("cash", Decimal(0)) - refund_total
     return {
         "sales_count": len(sales), "gross_sales": gross_sales,
         "refund_count": len(refunds), "refund_total": refund_total,
@@ -405,7 +445,7 @@ async def refund_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID
     returned_by_product: dict[str, Decimal] = {}
     for prior in prior_returns:
         key = str(prior.product_id)
-        returned_by_product[key] = returned_by_product.get(key, Decimal("0")) + Decimal(prior.quantity)
+        returned_by_product[key] = returned_by_product.get(key, Decimal(0)) + Decimal(prior.quantity)
     requested_by_product: dict[str, Decimal] = {}
     for raw in payload.get("lines", []):
         product_id = str(raw["product_id"])
@@ -481,7 +521,7 @@ async def refund_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID
                 "refund exceeds the customer's outstanding credit balance; "
                 "settle the account before refunding")
 
-    returned_cost = Decimal("0")
+    returned_cost = Decimal(0)
     refund = SaleReturn(id=uuid.UUID(str(requested_return_id)) if requested_return_id else None,
                         tenant_id=tenant_id, sale_id=sale.id, branch_id=sale.branch_id,
                         cash_session_id=uuid.UUID(str(cash_session_id)) if cash_session_id else None,
@@ -618,7 +658,7 @@ async def void_sale(db: AsyncSession, tenant_id: uuid.UUID, sale_id: uuid.UUID,
             for receivable in receivables:
                 receivable.status = "voided"
     reversed_cost = sum((Decimal(line.unit_cost or 0) * Decimal(line.quantity)
-                         for line in sale_lines), Decimal("0"))
+                         for line in sale_lines), Decimal(0))
     if reversed_cost:
         db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
                            debit=reversed_cost, credit=0))
@@ -730,7 +770,7 @@ async def void_sale_return(db: AsyncSession, tenant_id: uuid.UUID, return_id: uu
                 receivable.status = "open"
             remaining = Decimal("0.00")
     reversed_return_cost = sum((Decimal(line.unit_cost or 0) * Decimal(line.quantity)
-                                for line in lines), Decimal("0"))
+                                for line in lines), Decimal(0))
     if refund.item_condition == "resellable" and reversed_return_cost:
         db.add(JournalLine(journal_entry_id=journal.id, account_id=cogs.id,
                            debit=reversed_return_cost, credit=0))
@@ -794,7 +834,7 @@ async def create_held_sale(db: AsyncSession, tenant_id: uuid.UUID, user_id: uuid
         Product.tenant_id == tenant_id, Product.id.in_(product_ids), Product.active.is_(True),
         Product.pos_enabled.is_(True)))).all()
     products_by_id = {product.id: product for product in products}
-    subtotal = Decimal("0")
+    subtotal = Decimal(0)
     prepared: list[tuple[uuid.UUID, Decimal, Decimal]] = []
     for raw in raw_lines:
         product_id = uuid.UUID(str(raw["product_id"]))
@@ -894,7 +934,7 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
     if not cash_point:
         raise ValueError("cash point is not available at this branch")
     sale_id = uuid.UUID(str(payload["sale_id"])) if payload.get("sale_id") else uuid.uuid4()
-    subtotal = Decimal("0")
+    subtotal = Decimal(0)
     prepared: list[tuple[Product, uuid.UUID, Decimal, Decimal, Decimal, Decimal, list[dict[str, Any]]]] = []
     requested_quantities: dict[uuid.UUID, Decimal] = {}
     for raw in lines:
@@ -902,7 +942,7 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
         quantity = Decimal(str(raw["quantity"]))
         if quantity <= 0:
             raise ValueError("invalid product or quantity in sale")
-        requested_quantities[product_id] = requested_quantities.get(product_id, Decimal("0")) + quantity
+        requested_quantities[product_id] = requested_quantities.get(product_id, Decimal(0)) + quantity
 
     # Hold the inventory rows until this sale is committed. This prevents two
     # tills from both selling the final unit after reading the same balance.
@@ -933,7 +973,7 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
         )
         # Capture the weighted cost from the actual FEFO allocations. Later
         # supplier-price changes must not rewrite a posted receipt's margin.
-        allocated_cost = sum((entry["quantity"] * entry["unit_cost"] for entry in allocations), Decimal("0"))
+        allocated_cost = sum((entry["quantity"] * entry["unit_cost"] for entry in allocations), Decimal(0))
         unit_cost = money(allocated_cost / quantity) if quantity else money(product.cost_price)
         line_total = money(unit_price * quantity)
         subtotal += line_total
@@ -963,15 +1003,19 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
         if tax_rate not in approved_rates:
             raise ValueError(
                 f"tax rate {tax_rate}% is not an approved rate for this company")
-    tax_amount = money(taxable_amount * tax_rate / Decimal("100"))
+    tax_amount = money(taxable_amount * tax_rate / Decimal(100))
     total = money(taxable_amount + tax_amount)
     if total < 0:
         raise ValueError("discount cannot exceed subtotal")
-    paid = sum((money(item["amount"]) for item in payments), Decimal("0"))
+    paid = sum((money(item["amount"]) for item in payments), Decimal(0))
     if paid != total:
         raise ValueError(f"payment total {paid} does not match sale total {total}")
+    walkin_credit = False
     if any(payment["method"] == "credit" for payment in payments) and not customer_id:
-        raise ValueError("select a customer before using credit payment")
+        # Walk-in credit lands on the canonical bucket customer: the creditor
+        # is tracked and repayable without forcing a buyer record at the till.
+        customer_id = (await unknown_customer(db, tenant_id)).id
+        walkin_credit = True
     receipt = payload.get("receipt_number") or (
         f"CP{cash_point.number:02d}-{datetime.now(timezone.utc):%Y%m%d}-{sale_id.hex[:8].upper()}"
     )
@@ -1016,13 +1060,13 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
                 "low_stock": [], "duplicate": True}
     low_stock = []
     reported_low_stock: set[uuid.UUID] = set()
-    total_cost = Decimal("0")
+    total_cost = Decimal(0)
     for product, product_id, quantity, unit_price, line_total, unit_cost, allocations in prepared:
         sale_line = SaleLine(sale_id=sale.id, product_id=product_id, quantity=quantity,
                              unit_price=unit_price, unit_cost=unit_cost, line_total=line_total)
         db.add(sale_line)
         await db.flush()
-        remaining = Decimal("0")
+        remaining = Decimal(0)
         for allocation in allocations:
             adjustment = await adjust_stock(db, tenant_id, {
                 "branch_id": str(branch_id), "product_id": str(product_id),
@@ -1077,10 +1121,12 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
         await audit(db, tenant_id, "sale_hold.completed", "held_sale", str(held_sale.id), {
             "reference": held_sale.reference, "sale_id": str(sale.id), "receipt_number": receipt,
         }, device_id)
-    await award_sale_loyalty(db, tenant_id, sale.customer_id, sale.id, total,
-                              sale.sold_by_user_id)
-    await redeem_sale_loyalty(db, tenant_id, sale.customer_id, sale.id,
-                               loyalty_points_to_redeem, sale.sold_by_user_id)
+    # The walk-in bucket never earns or spends loyalty points.
+    if not walkin_credit:
+        await award_sale_loyalty(db, tenant_id, sale.customer_id, sale.id, total,
+                                  sale.sold_by_user_id)
+        await redeem_sale_loyalty(db, tenant_id, sale.customer_id, sale.id,
+                                   loyalty_points_to_redeem, sale.sold_by_user_id)
     await audit(db, tenant_id, "sale.posted", "sale", str(sale.id), {
         "receipt_number": receipt, "total": str(total), "line_count": len(lines),
         "cash_point_number": cash_point.number, "discount": str(discount),
@@ -1096,3 +1142,167 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
 
 __all__ = ["cancel_held_sale", "close_cash_session", "close_due_cash_sessions", "create_held_sale", "create_sale",
            "held_sale_details", "open_cash_session", "refund_sale", "void_sale", "void_sale_return"]
+
+
+SETTLEMENT_METHODS = {
+    "1000": "Cash", "1010": "Card", "1020": "Bank transfer", "1030": "Mobile money",
+}
+RECENT_PAYMENTS_LIMIT = 100
+
+
+async def credit_accounts(db: AsyncSession, tenant_id: uuid.UUID) -> dict[str, Any]:
+    """Who owes what from POS credit sales, grouped per customer.
+
+    Only unpaid documents appear in ``accounts`` — a customer whose every
+    receivable is paid has cleared their name from the list. The surrounding
+    ``totals`` and ``recent_payments`` keep the full picture (lifetime credit
+    given, repayments collected, and the settlement history) on the same
+    payload so the creditors page can render it without extra round-trips.
+    """
+    receivables = (await db.scalars(select(Receivable).where(
+        Receivable.tenant_id == tenant_id, Receivable.source_type == "pos_credit_sale",
+        Receivable.status.notin_(["voided", "cancelled"])).order_by(
+        Receivable.created_at))).all()
+    customer_ids = {r.customer_id for r in receivables if r.customer_id}
+    customers = {customer.id: customer for customer in (await db.scalars(select(Customer).where(
+        Customer.tenant_id == tenant_id, Customer.id.in_(customer_ids)))).all()} \
+        if customer_ids else {}
+    settlement_rows = (await db.execute(
+        select(LedgerSettlement, Receivable.reference, Receivable.customer_id,
+               Receivable.status, Account.code, Account.name, User.full_name)
+        .join(Receivable, Receivable.id == LedgerSettlement.receivable_id)
+        .join(Account, Account.id == LedgerSettlement.payment_account_id)
+        .outerjoin(User, User.id == LedgerSettlement.created_by_user_id)
+        .where(LedgerSettlement.tenant_id == tenant_id,
+               Receivable.tenant_id == tenant_id,
+               Receivable.source_type == "pos_credit_sale")
+        .order_by(LedgerSettlement.settled_on.desc(), LedgerSettlement.created_at.desc())
+    )).all() if receivables else []
+
+    def customer_name(customer_id: uuid.UUID | None) -> str:
+        customer = customers.get(customer_id)
+        return customer.name if customer else "Unknown customer"
+
+    def method_label(code: str, name: str) -> str:
+        return SETTLEMENT_METHODS.get(code, name)
+
+    payments_by_document: dict[uuid.UUID, list[dict[str, Any]]] = {}
+    repaid_by_customer: dict[uuid.UUID, Decimal] = {}
+    last_payment_by_customer: dict[uuid.UUID, str] = {}
+    recent_payments: list[dict[str, Any]] = []
+    for settlement, document_reference, debtor_id, document_status, code, name, recorder in settlement_rows:
+        payment = {
+            "date": settlement.settled_on.isoformat(),
+            "amount": str(settlement.amount),
+            "method": method_label(code, name),
+            "reference": settlement.reference,
+            "recorded_by": recorder,
+        }
+        payments_by_document.setdefault(settlement.receivable_id, []).append(payment)
+        repaid_by_customer[debtor_id] = repaid_by_customer.get(debtor_id, Decimal(0)) \
+            + Decimal(settlement.amount)
+        last_payment_by_customer.setdefault(debtor_id, settlement.settled_on.isoformat())
+        recent_payments.append({
+            "receivable_id": str(settlement.receivable_id),
+            "settled_on": settlement.settled_on.isoformat(),
+            "customer_id": str(debtor_id),
+            "customer_name": customer_name(debtor_id),
+            "document_reference": document_reference,
+            "amount": str(settlement.amount),
+            "method": method_label(code, name),
+            "reference": settlement.reference,
+            "recorded_by": recorder,
+            "document_status": document_status,
+        })
+    recent_payments = recent_payments[:RECENT_PAYMENTS_LIMIT]
+
+    accounts: dict[uuid.UUID, dict[str, Any]] = {}
+    credited_by_customer: dict[uuid.UUID, Decimal] = {}
+    total_outstanding = Decimal(0)
+    total_credited = Decimal(0)
+    open_documents = 0
+    today = date.today()
+    for receivable in receivables:
+        outstanding = money(Decimal(receivable.amount) - Decimal(receivable.received_amount or 0))
+        total_credited += Decimal(receivable.amount)
+        credited_by_customer[receivable.customer_id] = credited_by_customer.get(
+            receivable.customer_id, Decimal(0)) + Decimal(receivable.amount)
+        customer = customers.get(receivable.customer_id)
+        if receivable.status in {"open", "partially_paid"}:
+            total_outstanding += outstanding
+            open_documents += 1
+            entry = accounts.setdefault(receivable.customer_id, {
+                "customer_id": str(receivable.customer_id),
+                "customer_name": customer.name if customer else "Unknown customer",
+                "is_walkin": bool(customer and customer.customer_number == WALKIN_CUSTOMER_NUMBER),
+                "total_owed": Decimal(0),
+                "oldest_date": receivable.created_at,
+                "documents": [],
+            })
+            entry["total_owed"] = money(Decimal(entry["total_owed"]) + outstanding)
+            payments = payments_by_document.get(receivable.id, [])
+            entry["documents"].append({
+                "receivable_id": str(receivable.id),
+                "reference": receivable.reference,
+                "date": receivable.created_at.date().isoformat(),
+                "amount": str(receivable.amount),
+                "received_amount": str(receivable.received_amount or 0),
+                "outstanding": str(outstanding),
+                "status": receivable.status,
+                "age_days": max(0, (today - receivable.created_at.date()).days),
+                "payments": payments,
+                "last_payment": payments[0]["date"] if payments else None,
+            })
+    result = []
+    for debtor_id, entry in accounts.items():
+        entry["total_owed"] = str(entry["total_owed"])
+        entry["lifetime_credited"] = str(money(credited_by_customer.get(debtor_id, Decimal(0))))
+        entry["lifetime_repaid"] = str(money(repaid_by_customer.get(debtor_id, Decimal(0))))
+        entry["last_payment"] = last_payment_by_customer.get(debtor_id)
+        result.append(entry)
+    return {
+        "totals": {
+            "outstanding": str(money(total_outstanding)),
+            "credited": str(money(total_credited)),
+            "repaid": str(money(sum(repaid_by_customer.values(), Decimal(0)))),
+            "creditors": len(accounts),
+            "documents": open_documents,
+        },
+        "accounts": sorted(result, key=lambda item: Decimal(item["total_owed"]), reverse=True),
+        "recent_payments": recent_payments,
+    }
+
+
+async def settle_pos_credit(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
+                            user_id: uuid.UUID, device_id: str) -> dict[str, Any]:
+    """Record a till-level repayment against a POS credit sale.
+
+    Delegates to the accounting module's settlement so the ledger entry
+    (Dr cash/bank, Cr accounts receivable) and the settlement allocation are
+    identical to a repayment recorded from the accounting workspace.
+    """
+    receivable = await db.scalar(select(Receivable).where(
+        Receivable.id == uuid.UUID(str(payload["receivable_id"])),
+        Receivable.tenant_id == tenant_id, Receivable.source_type == "pos_credit_sale"))
+    if not receivable or receivable.status in {"paid", "voided", "cancelled"}:
+        raise ValueError("this credit sale is not awaiting payment")
+    outstanding = money(Decimal(receivable.amount) - Decimal(receivable.received_amount or 0))
+    amount = money(payload["amount"]) if payload.get("amount") is not None else outstanding
+    if amount <= 0 or amount > outstanding:
+        raise ValueError(f"payment must be between 0 and {outstanding}")
+    settlement_account = await tender_account(db, tenant_id, payload["method"])
+    record = await settle_receivable(db, tenant_id, receivable.id, {
+        "amount": str(amount),
+        "settled_on": payload.get("settled_on") or date.today(),
+        "payment_account_id": settlement_account.id,
+        "reference": payload["reference"],
+    }, user_id)
+    remaining = money(Decimal(receivable.amount) - Decimal(receivable.received_amount or 0))
+    await audit(db, tenant_id, "credit.payment_recorded", "receivable", str(receivable.id), {
+        "reference": receivable.reference, "customer_id": str(receivable.customer_id),
+        "paid_amount": str(record.amount), "outstanding": str(remaining),
+        "status": receivable.status, "method": payload["method"],
+    }, device_id)
+    return {"receivable_id": str(receivable.id), "status": receivable.status,
+            "paid": str(record.amount), "outstanding": str(remaining),
+            "journal_entry_id": str(record.journal_entry_id)}

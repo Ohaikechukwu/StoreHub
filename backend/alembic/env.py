@@ -26,7 +26,15 @@ _STATEMENT_MARKER = "\n-- statement\n"
 
 
 def database_url() -> str:
-    return settings.database_url.replace("+aiosqlite", "").replace("+asyncpg", "")
+    # SQLAlchemy 2.1 resolves a bare postgresql:// URL to the psycopg (v3)
+    # dialect, which is not installed; the migration engine must name the
+    # pinned psycopg2 driver explicitly.
+    return (
+        settings.database_url
+        .replace("+aiosqlite", "")
+        .replace("+asyncpg", "")
+        .replace("postgresql://", "postgresql+psycopg2://", 1)
+    )
 
 
 def _baseline_statements() -> list[str]:

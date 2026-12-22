@@ -25,6 +25,16 @@ harness was not re-run (its /tmp dependencies are environment-local); the new
 actions follow the same permission-gated, server-confirmed patterns the
 harness already covers.
 
+### Deploy blocker follow-up
+
+The two TypeScript errors in `src/app/security/page.tsx` (from the earlier
+clinical-access work stream) blocked `npm run build` on deploy and were fixed:
+`ClinicalAccessEvent` now matches the real backend response
+(`fields_accessed` is nullable JSON **text**, not an array — the page also had
+a latent runtime crash calling `.join` on it), and clinical events are adapted
+into `AuditPresentation` (entity = the patient record) before reaching the
+shared `auditSummary`/`auditWhen` helpers. Full `npm run build` passes.
+
 ## Scope
 
 Implements the approved repair order from

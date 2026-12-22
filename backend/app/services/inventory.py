@@ -10,13 +10,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.accounting import JournalEntry, JournalLine
 from app.models.catalog import Product
 from app.models.inventory import (
-    InventoryWriteOff, ProductBatch, StockBalance, StockCount, StockCountLine, StockMovement,
-    StockTransfer, StockTransferLine,
+    InventoryWriteOff,
+    ProductBatch,
+    StockBalance,
+    StockCount,
+    StockCountLine,
+    StockMovement,
+    StockReset,
+    StockTransfer,
+    StockTransferLine,
 )
 from app.models.organization import Branch
 from app.services.common import account, audit, money
 
-LOW_STOCK_QUANTITY = Decimal("10")
+LOW_STOCK_QUANTITY = Decimal(10)
 
 
 async def get_balance(db: AsyncSession, tenant_id: uuid.UUID, branch_id: uuid.UUID,
@@ -35,6 +42,30 @@ def _expiry_date(value: Any) -> date | None:
     if isinstance(value, date):
         return value
     return date.fromisoformat(str(value))
+
+
+async def _allocate_batch_numbers(db: AsyncSession, tenant_id: uuid.UUID,
+                                  branch_id: uuid.UUID, prefix: str, count: int) -> list[str]:
+    """Sequential system batch numbers ``{prefix}-{YYYYMMDD}-{NNNN}``.
+
+    Every stock receipt is batched so COGS follows the real receipt cost; the
+    caller supplies one only when a user or offline payload explicitly did.
+    Numbers skip anything already taken for this branch and day.
+    """
+    stamp = date.today().strftime("%Y%m%d")
+    taken = set((await db.scalars(select(ProductBatch.batch_number).where(
+        ProductBatch.tenant_id == tenant_id, ProductBatch.branch_id == branch_id,
+        ProductBatch.batch_number.like(f"{prefix}-{stamp}-%")))).all())
+    numbers: list[str] = []
+    counter = 0
+    while len(numbers) < max(count, 1):
+        counter += 1
+        candidate = f"{prefix}-{stamp}-{counter:04d}"
+        if candidate in taken:
+            continue
+        taken.add(candidate)
+        numbers.append(candidate)
+    return numbers
 
 
 async def _locked_balance(db: AsyncSession, tenant_id: uuid.UUID, branch_id: uuid.UUID,
@@ -88,8 +119,8 @@ async def allocate_stock_batches(db: AsyncSession, tenant_id: uuid.UUID, branch_
     ).order_by(ProductBatch.expiry_date.is_(None), ProductBatch.expiry_date, ProductBatch.created_at)
         .with_for_update())).all()
     today = date.today()
-    tracked_quantity = sum((Decimal(batch.quantity or 0) for batch in batches), Decimal("0"))
-    unbatched_quantity = max(Decimal("0"), Decimal(balance.quantity or 0) - tracked_quantity)
+    tracked_quantity = sum((Decimal(batch.quantity or 0) for batch in batches), Decimal(0))
+    unbatched_quantity = max(Decimal(0), Decimal(balance.quantity or 0) - tracked_quantity)
     remaining = quantity
     allocations: list[dict[str, Any]] = []
     for batch in batches:
@@ -246,8 +277,16 @@ async def receive_stock(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[st
         expiry = expiry_value if isinstance(expiry_value, date) else date.fromisoformat(str(expiry_value))
         if expiry < date.today():
             raise ValueError("cannot receive already-expired stock")
+    # Batch numbers are system-assigned; a user-supplied one (offline payload
+    # or API client) is honoured, an absent one is generated so receipts are
+    # never unbatched.
+    batch_number = str(payload.get("batch_number") or "").strip() or None
+    if batch_number is None:
+        [batch_number] = await _allocate_batch_numbers(
+            db, tenant_id, uuid.UUID(str(payload["branch_id"])), "RCPT", 1)
     result = await adjust_stock(db, tenant_id, {
         **payload,
+        "batch_number": batch_number,
         "movement_type": receipt_type,
         "reason": f"{source_reference}: {reason}",
     }, device_id, "inventory_receipt")
@@ -337,9 +376,14 @@ async def receive_opening_stock(db: AsyncSession, tenant_id: uuid.UUID, payload:
     }
 
     import_id = uuid.uuid4()
+    # Batch numbers are system-assigned when the sheet does not carry one, so
+    # bulk imports never land as unbatched stock.
+    generated_batches = iter(await _allocate_batch_numbers(
+        db, tenant_id, branch_id, "UP",
+        sum(1 for item in items if not (item.get("batch_number") and str(item["batch_number"]).strip()))))
     movements: list[StockMovement] = []
-    total_quantity = Decimal("0")
-    amount = Decimal("0")
+    total_quantity = Decimal(0)
+    amount = Decimal(0)
     for item in items:
         stock_code = str(item["stock_code"]).strip().upper()
         product = products_by_code[stock_code]
@@ -350,7 +394,8 @@ async def receive_opening_stock(db: AsyncSession, tenant_id: uuid.UUID, payload:
             balance = await _locked_balance(db, tenant_id, branch_id, product.id)
             balances_by_product[product.id] = balance
         balance.quantity = Decimal(balance.quantity or 0) + quantity
-        batch_number = (str(item["batch_number"]).strip() if item.get("batch_number") else None)
+        batch_number = (str(item["batch_number"]).strip() if item.get("batch_number")
+                        else next(generated_batches))
         expiry = _expiry_date(item.get("expiry_date"))
         if batch_number:
             key = (product.id, batch_number)
@@ -550,8 +595,8 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
     await db.flush()
     # Shortage and surplus are tracked separately: a count that contains both
     # must leave a ledger trace of both directions, not just their net.
-    shortage_cost = Decimal("0")
-    surplus_cost = Decimal("0")
+    shortage_cost = Decimal(0)
+    surplus_cost = Decimal(0)
     for line in lines:
         product_id = uuid.UUID(str(line["product_id"]))
         counted = Decimal(str(line["counted_quantity"]))
@@ -633,3 +678,121 @@ async def post_stock_count(db: AsyncSession, tenant_id: uuid.UUID, payload: dict
     return {"stock_count_id": str(count.id), "status": count.status,
             "variance_cost": str(variance_cost), "shortage_cost": str(shortage_cost),
             "surplus_cost": str(surplus_cost)}
+
+
+async def reset_stock_to_zero(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
+                              user_id: uuid.UUID, device_id: str) -> dict[str, Any]:
+    """Zero a tenant's stock as a platform super admin, preserving every trace.
+
+    A phantom delivery or a bad import can leave balances that never existed
+    physically.  This is the platform-level correction: each product is
+    depleted through the same FEFO, batch-aware, movement-writing path as a
+    short stock count, so the ledger keeps the complete before-state.  Nothing
+    is deleted — balances reach zero, movements and batches carry
+    reference_type="stock_reset", and the audit event snapshots what was zeroed.
+    """
+    reason = str(payload.get("reason") or "").strip()
+    if len(reason) < 4:
+        raise ValueError("a stock reset requires a reason of at least 4 characters")
+    branch_id = payload.get("branch_id")
+    if branch_id:
+        branch_id = uuid.UUID(str(branch_id))
+        if await db.scalar(select(Branch.id).where(
+            Branch.id == branch_id, Branch.tenant_id == tenant_id, Branch.active.is_(True)).limit(1)
+        ) is None:
+            raise ValueError("active branch not found")
+    product_ids = [uuid.UUID(str(value)) for value in (payload.get("product_ids") or [])]
+
+    # Enumerate first (ordered), then lock and deplete in the same order: POS
+    # sales lock single rows without ordering, so a deterministic sweep is the
+    # deadlock guard.
+    filters = [StockBalance.tenant_id == tenant_id, StockBalance.quantity > 0]
+    if branch_id:
+        filters.append(StockBalance.branch_id == branch_id)
+    if product_ids:
+        filters.append(StockBalance.product_id.in_(product_ids))
+    balances = (await db.scalars(select(StockBalance).where(*filters).order_by(
+        StockBalance.branch_id, StockBalance.product_id))).all()
+    if not balances:
+        raise ValueError("no stock to reset in the requested scope")
+
+    reset = StockReset(tenant_id=tenant_id, branch_id=branch_id, reason=reason,
+                       requested_by_user_id=user_id)
+    db.add(reset)
+    await db.flush()
+
+    branches = {branch.id: branch for branch in (await db.scalars(select(Branch).where(
+        Branch.tenant_id == tenant_id)))}
+    products = {product.id: product for product in (await db.scalars(select(Product).where(
+        Product.tenant_id == tenant_id, Product.id.in_({b.product_id for b in balances}))))}
+
+    total_value = Decimal(0)
+    before_snapshot: list[dict[str, Any]] = []
+    for balance in balances:
+        # Re-lock: a concurrent sale between enumeration and here may have
+        # changed the shelf; the locked value is the real before-state.
+        locked = await _locked_balance(db, tenant_id, balance.branch_id, balance.product_id)
+        quantity = Decimal(locked.quantity or 0)
+        if quantity <= 0:
+            continue
+        product = products.get(balance.product_id)
+        allocations = await allocate_stock_batches(
+            db, tenant_id, balance.branch_id, balance.product_id, quantity, product,
+            include_expired=True,
+        )
+        product_value = Decimal(0)
+        batch_lines: list[dict[str, Any]] = []
+        for allocation in allocations:
+            product_value += money(Decimal(allocation["quantity"]) * Decimal(allocation["unit_cost"] or 0))
+            await adjust_stock(db, tenant_id, {
+                "branch_id": str(balance.branch_id), "product_id": str(balance.product_id),
+                "quantity": str(-Decimal(allocation["quantity"])),
+                "batch_number": allocation["batch_number"],
+                "unit_cost": str(allocation["unit_cost"]),
+                "movement_type": "stock_reset", "reason": reason,
+            }, device_id, "stock_reset", reset.id)
+            batch_lines.append({
+                "batch_number": allocation["batch_number"],
+                "quantity": str(allocation["quantity"]),
+                "unit_cost": str(allocation["unit_cost"]),
+                "expiry_date": str(allocation["expiry_date"]) if allocation["expiry_date"] else None,
+            })
+        total_value += product_value
+        before_snapshot.append({
+            "branch_id": str(balance.branch_id),
+            "branch_name": branches[balance.branch_id].name if balance.branch_id in branches else None,
+            "product_id": str(balance.product_id),
+            "sku": product.sku if product else None,
+            "name": product.name if product else None,
+            "quantity": str(quantity),
+            "value": str(money(product_value)),
+            "batches": batch_lines,
+        })
+
+    total_value = money(total_value)
+    reset.products_affected = len(before_snapshot)
+    reset.total_value = total_value
+    journal_id = None
+    if total_value > 0:
+        adjustments = await account(db, tenant_id, "5300", "Inventory adjustments", "expense")
+        inventory = await account(db, tenant_id, "1200", "Inventory asset", "asset")
+        journal = JournalEntry(tenant_id=tenant_id, reference_type="stock_reset",
+                               reference_id=reset.id,
+                               description=f"Stock reset to zero: {reason}")
+        db.add(journal)
+        await db.flush()
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=adjustments.id,
+                           debit=total_value, credit=0))
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                           debit=0, credit=total_value))
+        journal_id = str(journal.id)
+    await audit(db, tenant_id, "platform.stock_zeroed", "stock_reset", str(reset.id), {
+        "reason": reason,
+        "branch_id": str(branch_id) if branch_id else None,
+        "products_affected": len(before_snapshot),
+        "total_value": str(total_value),
+        "journal_entry_id": journal_id,
+        "requested_by": str(user_id),
+    }, device_id, before={"stock": before_snapshot})
+    return {"stock_reset_id": str(reset.id), "products_affected": len(before_snapshot),
+            "total_value": str(total_value), "journal_entry_id": journal_id}

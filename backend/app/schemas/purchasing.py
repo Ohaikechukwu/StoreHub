@@ -102,3 +102,7 @@ class PurchaseReceive(BaseModel):
 
 class PurchaseOrderRollback(BaseModel):
     reason: str = Field(min_length=2, max_length=240)
+
+
+class PurchaseOrderCancel(BaseModel):
+    reason: str | None = Field(default=None, max_length=240)

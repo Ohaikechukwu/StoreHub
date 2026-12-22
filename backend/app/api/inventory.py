@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.authorization import authorize
+from app.core.authorization import authorize, has_permission
 from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
 from app.models.accounting import JournalEntry
@@ -26,6 +26,7 @@ from app.schemas.inventory import (
     InventoryTransfer,
     InventoryWriteOffCreate,
     StockCountCreate,
+    StockUpsertRequest,
 )
 from app.services.inventory import (
     LOW_STOCK_QUANTITY,
@@ -40,6 +41,7 @@ from app.services.local_replication import (
     edge_mode_enabled,
     enqueue_local_command,
 )
+from app.services.purchasing import create_stock_upload_order
 
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
@@ -181,6 +183,29 @@ async def bulk_receive(data: BulkInventoryReceive, actor: CurrentActor = Depends
     assert_branch_access(actor, data.branch_id)
     result = await receive_opening_stock(db, actor.tenant_id, data.model_dump(mode="json"),
                                          str(actor.user_id))
+    await db.commit()
+    return result
+
+
+@router.post("/upsert")
+async def upsert_stock(data: StockUpsertRequest, actor: CurrentActor = Depends(current_actor),
+                       db: AsyncSession = Depends(get_db)):
+    """Spreadsheet upsert: create missing products and one draft purchase order.
+
+    Deliberately online-only — product creation has no offline command replay,
+    so this must never be enqueued for store nodes. Stock arrives when the
+    draft order is reviewed and received in Purchasing, like any other PO.
+    """
+    await authorize(db, actor, "inventory.receive", request={"branch_id": str(data.branch_id)})
+    assert_branch_access(actor, data.branch_id)
+    can_create_products = await has_permission(db, actor, "catalog.product.create")
+    try:
+        result = await create_stock_upload_order(db, actor.tenant_id, data.model_dump(mode="json"),
+                                                 actor.user_id, str(actor.user_id),
+                                                 can_create_products)
+    except ValueError as caught:
+        await db.rollback()
+        raise HTTPException(400, str(caught)) from caught
     await db.commit()
     return result
 

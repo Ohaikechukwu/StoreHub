@@ -10,7 +10,15 @@ from app.core.config import settings
 
 
 def _sync_database_url() -> str:
-    return settings.database_url.replace("+aiosqlite", "").replace("+asyncpg", "")
+    # SQLAlchemy 2.1 resolves a bare postgresql:// URL to the psycopg (v3)
+    # dialect, which is not installed; the sync migration engine must name
+    # the pinned psycopg2 driver explicitly.
+    return (
+        settings.database_url
+        .replace("+aiosqlite", "")
+        .replace("+asyncpg", "")
+        .replace("postgresql://", "postgresql+psycopg2://", 1)
+    )
 
 
 def _alembic_config() -> Config:

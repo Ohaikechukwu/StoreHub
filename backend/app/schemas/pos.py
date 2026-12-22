@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -90,3 +90,13 @@ class CashPointCreate(BaseModel):
 class CashPointUpdate(BaseModel):
     branch_id: uuid.UUID | None = None
     active: bool | None = None
+
+
+class CreditSettle(BaseModel):
+    """A till-level repayment against one POS credit sale."""
+    receivable_id: uuid.UUID
+    # None means "settle the full outstanding balance".
+    amount: Decimal | None = Field(default=None, gt=0)
+    method: Literal["cash", "card", "bank_transfer", "mobile_money"] = "cash"
+    reference: str = Field(min_length=4, max_length=120)
+    settled_on: date | None = None

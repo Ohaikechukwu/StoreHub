@@ -130,6 +130,9 @@ async def describe_audit_events(db: AsyncSession, events: list[AuditEvent], *, a
                 verb = "reactivated" if after["active"] else "deactivated"
         if event.action == "product.imported" and isinstance(after.get("created"), int):
             description = f"{actor_name} imported {after['created']} products into the catalogue"
+        elif event.action == "platform.stock_zeroed" and isinstance(after.get("products_affected"), int):
+            description = (f"{actor_name} zeroed the stock of {after['products_affected']} "
+                           f"products (value {after.get('total_value', '0')})")
         elif verb:
             description = f"{actor_name} {verb} {subject}"
         else:
