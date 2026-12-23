@@ -16,6 +16,9 @@ class Customer(UUIDAuditMixin, Base):
     phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
     email: Mapped[str | None] = mapped_column(String(200), nullable=True)
     address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Maximum outstanding credit this customer may hold at once. Null means
+    # the company has set no limit for this customer.
+    credit_limit: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 

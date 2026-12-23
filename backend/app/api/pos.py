@@ -49,6 +49,7 @@ from app.services.pos import (
     create_held_sale,
     create_sale,
     credit_accounts,
+    customer_statement,
     held_sale_details,
     open_cash_session,
     refund_sale,
@@ -296,6 +297,19 @@ async def settle_credit(data: CreditSettle, actor: CurrentActor = Depends(curren
         raise HTTPException(400, str(caught)) from caught
     await db.commit()
     return result
+
+
+@router.get("/credit/customers/{customer_id}/statement")
+async def credit_statement(customer_id: uuid.UUID, start: date | None = None,
+                           end: date | None = None,
+                           actor: CurrentActor = Depends(current_actor),
+                           db: AsyncSession = Depends(get_db)):
+    """Printable per-customer credit statement: charges, repayments, balances."""
+    await authorize(db, actor, "sales.read")
+    try:
+        return await customer_statement(db, actor.tenant_id, customer_id, start, end)
+    except ValueError as caught:
+        raise HTTPException(404, str(caught)) from caught
 
 
 @router.get("/customers/{customer_id}/loyalty")

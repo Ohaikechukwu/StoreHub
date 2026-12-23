@@ -10,6 +10,7 @@ class CustomerCreate(BaseModel):
     phone: str | None = Field(default=None, max_length=40)
     email: str | None = Field(default=None, max_length=200)
     address: str | None = None
+    credit_limit: Decimal | None = Field(default=None, ge=0)
 
 
 class CustomerUpdate(BaseModel):
@@ -17,6 +18,7 @@ class CustomerUpdate(BaseModel):
     phone: str | None = Field(default=None, max_length=40)
     email: str | None = Field(default=None, max_length=200)
     address: str | None = None
+    credit_limit: Decimal | None = Field(default=None, ge=0)
     active: bool | None = None
 
 

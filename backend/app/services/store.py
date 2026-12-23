@@ -32,8 +32,8 @@ async def update_customer(db: AsyncSession, tenant_id: uuid.UUID, customer_id: u
         Customer.id == customer_id, Customer.tenant_id == tenant_id).with_for_update())
     if not customer:
         raise ValueError("customer not found")
-    before = {field: getattr(customer, field) for field in ("name", "phone", "email", "address", "active")}
-    for field in ("name", "phone", "email", "address", "active"):
+    before = {field: getattr(customer, field) for field in ("name", "phone", "email", "address", "credit_limit", "active")}
+    for field in ("name", "phone", "email", "address", "credit_limit", "active"):
         if field in payload:
             value = payload[field]
             setattr(customer, field, value.strip() if isinstance(value, str) else value)

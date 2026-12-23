@@ -41,7 +41,8 @@ async def add_customer(data: CustomerCreate, actor: CurrentActor = Depends(curre
     await db.commit()
     return {"id": str(customer.id), "customer_number": customer.customer_number,
             "name": customer.name, "phone": customer.phone, "email": customer.email,
-            "address": customer.address, "active": customer.active}
+            "address": customer.address, "credit_limit": str(customer.credit_limit) if customer.credit_limit is not None else None,
+            "active": customer.active}
 
 
 @router.get("/customers")
@@ -71,7 +72,8 @@ async def edit_customer(customer_id: uuid.UUID, data: CustomerUpdate,
     await db.commit()
     return {"id": str(customer.id), "customer_number": customer.customer_number,
             "name": customer.name, "phone": customer.phone, "email": customer.email,
-            "address": customer.address, "active": customer.active}
+            "address": customer.address, "credit_limit": str(customer.credit_limit) if customer.credit_limit is not None else None,
+            "active": customer.active}
 
 
 @router.delete("/customers/{customer_id}")

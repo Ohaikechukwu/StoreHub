@@ -1019,11 +1019,16 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
     if paid != total:
         raise ValueError(f"payment total {paid} does not match sale total {total}")
     walkin_credit = False
-    if any(payment["method"] == "credit" for payment in payments) and not customer_id:
+    credit_payments = [payment for payment in payments if payment["method"] == "credit"]
+    if credit_payments and not customer_id:
         # Walk-in credit lands on the canonical bucket customer: the creditor
         # is tracked and repayable without forcing a buyer record at the till.
         customer_id = (await unknown_customer(db, tenant_id)).id
         walkin_credit = True
+    if credit_payments and customer_id:
+        await enforce_credit_limit(
+            db, tenant_id, uuid.UUID(str(customer_id)),
+            sum((money(payment["amount"]) for payment in credit_payments), Decimal(0)))
     receipt = payload.get("receipt_number") or (
         f"CP{cash_point.number:02d}-{datetime.now(timezone.utc):%Y%m%d}-{sale_id.hex[:8].upper()}"
     )
@@ -1161,6 +1166,114 @@ SETTLEMENT_METHODS = {
     "1000": "Cash", "1010": "Card", "1020": "Bank transfer", "1030": "Mobile money",
 }
 RECENT_PAYMENTS_LIMIT = 100
+
+
+async def outstanding_credit(db: AsyncSession, tenant_id: uuid.UUID,
+                             customer_id: uuid.UUID) -> Decimal:
+    """Total unpaid POS-credit balance currently carried by one customer."""
+    rows = (await db.execute(select(Receivable.amount, Receivable.received_amount).where(
+        Receivable.tenant_id == tenant_id, Receivable.customer_id == customer_id,
+        Receivable.source_type == "pos_credit_sale",
+        Receivable.status.in_(["open", "partially_paid"])))).all()
+    return money(sum((Decimal(amount) - Decimal(received or 0) for amount, received in rows), Decimal(0)))
+
+
+async def enforce_credit_limit(db: AsyncSession, tenant_id: uuid.UUID,
+                               customer_id: uuid.UUID, new_credit: Decimal) -> None:
+    """Reject a credit sale that would push the customer past their limit.
+
+    A customer without a configured limit is never blocked. The walk-in
+    bucket customer is limitable too, which lets a company cap anonymous
+    credit as a policy without naming every debtor.
+    """
+    customer = await db.get(Customer, customer_id)
+    if not customer or customer.credit_limit is None:
+        return
+    outstanding = await outstanding_credit(db, tenant_id, customer_id)
+    projected = outstanding + new_credit
+    if projected > Decimal(str(customer.credit_limit)):
+        label = customer.name if customer.customer_number != WALKIN_CUSTOMER_NUMBER else "Walk-in credit"
+        raise ValueError(
+            f"credit limit exceeded for {label}: outstanding {outstanding} + {new_credit} "
+            f"would exceed the {customer.credit_limit} limit; record a repayment or raise the limit")
+
+
+async def customer_statement(db: AsyncSession, tenant_id: uuid.UUID, customer_id: uuid.UUID,
+                             start: date | None = None, end: date | None = None) -> dict[str, Any]:
+    """A printable per-customer credit statement: charges, repayments, balance.
+
+    Rows are dated documents (credit sales) and dated repayments against them.
+    The opening balance carries every charge and repayment dated before
+    ``start``, so a printed window always reconciles with the live
+    outstanding balance regardless of how far back the history goes.
+    """
+    customer = await db.get(Customer, customer_id)
+    if not customer or customer.tenant_id != tenant_id:
+        raise ValueError("customer not found")
+    receivables = (await db.scalars(select(Receivable).where(
+        Receivable.tenant_id == tenant_id, Receivable.customer_id == customer_id,
+        Receivable.source_type == "pos_credit_sale",
+        Receivable.status.notin_(["voided", "cancelled"])).order_by(Receivable.created_at))).all()
+    payment_rows = (await db.scalars(select(LedgerSettlement).where(
+        LedgerSettlement.tenant_id == tenant_id,
+        LedgerSettlement.receivable_id.in_([r.id for r in receivables] or [uuid.uuid4()])).order_by(
+        LedgerSettlement.settled_on, LedgerSettlement.created_at))).all() if receivables else []
+    payments_by_document: dict[uuid.UUID, list[LedgerSettlement]] = {}
+    for row in payment_rows:
+        payments_by_document.setdefault(row.receivable_id, []).append(row)
+
+    def as_date(value) -> date:
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        return datetime.now(timezone.utc).date()
+
+    rows: list[dict[str, Any]] = []
+    opening_balance = Decimal("0")
+    lifetime_charges = Decimal("0")
+    lifetime_payments = Decimal("0")
+    for receivable in receivables:
+        charge_date = as_date(receivable.created_at)
+        amount = Decimal(receivable.amount)
+        lifetime_charges += amount
+        in_window = (start is None or charge_date >= start) and (end is None or charge_date <= end)
+        if start is not None and charge_date < start:
+            opening_balance += amount
+        if in_window:
+            rows.append({"date": charge_date.isoformat(), "type": "credit_sale",
+                         "reference": receivable.reference, "description": "Credit sale",
+                         "charge": str(amount), "payment": "0.00",
+                         "status": receivable.status})
+        for settlement in payments_by_document.get(receivable.id, []):
+            settled_date = as_date(settlement.settled_on)
+            paid = Decimal(settlement.amount)
+            lifetime_payments += paid
+            if start is not None and settled_date < start:
+                opening_balance -= paid
+            if (start is None or settled_date >= start) and (end is None or settled_date <= end):
+                rows.append({"date": settled_date.isoformat(), "type": "repayment",
+                             "reference": settlement.reference or receivable.reference,
+                             "description": "Payment received",
+                             "charge": "0.00", "payment": str(paid),
+                             "status": "settled"})
+    rows.sort(key=lambda item: (item["date"], 0 if item["type"] == "credit_sale" else 1))
+    closing_balance = opening_balance
+    for row in rows:
+        closing_balance += Decimal(row["charge"]) - Decimal(row["payment"])
+    return {
+        "customer": {"id": str(customer.id), "customer_number": customer.customer_number,
+                     "name": customer.name, "phone": customer.phone, "email": customer.email,
+                     "credit_limit": str(customer.credit_limit) if customer.credit_limit is not None else None},
+        "period": {"start": start.isoformat() if start else None,
+                   "end": end.isoformat() if end else None},
+        "opening_balance": str(money(opening_balance)),
+        "closing_balance": str(money(closing_balance)),
+        "outstanding_balance": str(await outstanding_credit(db, tenant_id, customer_id)),
+        "totals": {"charges": str(money(lifetime_charges)), "payments": str(money(lifetime_payments)),
+                   "lifetime_balance": str(money(lifetime_charges - lifetime_payments))},
+        "rows": rows,
+    }
 
 
 async def credit_accounts(db: AsyncSession, tenant_id: uuid.UUID) -> dict[str, Any]:
