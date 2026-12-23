@@ -31,6 +31,8 @@ from app.services.purchasing import (
     approve_purchase_order,
     cancel_purchase_order,
     create_purchase_order,
+    draft_purchase_order_from_suggestions,
+    reorder_suggestions,
     create_supplier_invoice_draft,
     generate_supplier_code,
     post_supplier_invoice,
@@ -389,6 +391,31 @@ async def get_order(order_id: uuid.UUID, actor: CurrentActor = Depends(current_a
                        "batch_number": line.batch_number,
                        "expiry_date": line.expiry_date.isoformat() if line.expiry_date else None}
                       for line, product in lines]}
+
+
+@router.get("/reorder-suggestions")
+async def list_reorder_suggestions(branch_id: uuid.UUID,
+                                   actor: CurrentActor = Depends(current_actor),
+                                   db: AsyncSession = Depends(get_db)):
+    """Products at or below reorder level with an order-up-to quantity."""
+    await authorize(db, actor, "purchasing.read")
+    assert_branch_access(actor, branch_id)
+    return await reorder_suggestions(db, actor.tenant_id, branch_id)
+
+
+@router.post("/reorder-suggestions/draft-po")
+async def create_reorder_draft_po(data: dict,
+                                  actor: CurrentActor = Depends(current_actor),
+                                  db: AsyncSession = Depends(get_db)):
+    """Raise a draft purchase order from accepted reorder suggestions."""
+    await authorize(db, actor, "purchasing.create", request=data)
+    try:
+        result = await draft_purchase_order_from_suggestions(
+            db, actor.tenant_id, data, str(actor.user_id))
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
 
 
 @router.get("/orders")

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import JournalEntry, JournalLine, Payable
 from app.models.catalog import Product, ProductPriceHistory
-from app.models.inventory import ProductBatch
+from app.models.inventory import ProductBatch, StockBalance
 from app.models.organization import Branch
 from app.models.purchasing import PurchaseOrder, PurchaseOrderLine, Supplier
 from app.services import product_category as category_register
@@ -845,3 +845,73 @@ async def receive_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_i
         }, device_id)
     return {"purchase_order_id": str(order.id), "status": order.status,
             "received_total": str(received_total)}
+
+
+async def reorder_suggestions(db: AsyncSession, tenant_id: uuid.UUID,
+                              branch_id: uuid.UUID) -> list[dict[str, Any]]:
+    """Products at or below their reorder level, with an order-up-to quantity.
+
+    The suggested quantity tops the stock back up to ``reorder_max`` when one
+    is configured, otherwise to twice the reorder level — the conventional
+    order-up-to heuristic. Products without a reorder level are untracked and
+    never suggested. Each row carries the last supplier the product was
+    purchased from, so a buyer can raise the draft PO without research.
+    """
+    products = (await db.scalars(select(Product).where(
+        Product.tenant_id == tenant_id, Product.active.is_(True),
+        Product.reorder_level > 0).order_by(Product.name))).all()
+    if not products:
+        return []
+    balances = {balance.product_id: Decimal(balance.quantity) for balance in
+                (await db.scalars(select(StockBalance).where(
+                    StockBalance.tenant_id == tenant_id,
+                    StockBalance.branch_id == branch_id))).all()}
+    supplier_rows = (await db.execute(
+        select(PurchaseOrderLine.product_id, PurchaseOrder.supplier_id, Supplier.name,
+               PurchaseOrder.created_at)
+        .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderLine.purchase_order_id)
+        .join(Supplier, Supplier.id == PurchaseOrder.supplier_id)
+        .where(PurchaseOrder.tenant_id == tenant_id,
+               PurchaseOrder.status.notin_(["cancelled"]))
+        .order_by(PurchaseOrder.created_at.desc()))).all()
+    last_supplier: dict[uuid.UUID, tuple[uuid.UUID, str]] = {}
+    for product_id, supplier_id, supplier_name, _created in supplier_rows:
+        if product_id not in last_supplier:
+            last_supplier[product_id] = (supplier_id, supplier_name)
+    suggestions = []
+    for product in products:
+        on_hand = balances.get(product.id, Decimal(0))
+        if on_hand > Decimal(product.reorder_level):
+            continue
+        target = Decimal(product.reorder_max) if product.reorder_max is not None \
+            else Decimal(product.reorder_level) * 2
+        suggested = max(target - on_hand, Decimal(1))
+        supplier_id, supplier_name = last_supplier.get(product.id, (None, None))
+        suggestions.append({
+            "product_id": str(product.id), "sku": product.sku, "name": product.name,
+            "unit": product.unit, "on_hand": str(on_hand),
+            "reorder_level": product.reorder_level,
+            "reorder_max": product.reorder_max,
+            "target": str(target), "suggested_quantity": str(suggested),
+            "unit_cost": str(product.cost_price),
+            "supplier_id": str(supplier_id) if supplier_id else None,
+            "supplier_name": supplier_name,
+        })
+    return suggestions
+
+
+async def draft_purchase_order_from_suggestions(db: AsyncSession, tenant_id: uuid.UUID,
+                                                 payload: dict[str, Any],
+                                                 device_id: str) -> dict[str, Any]:
+    """Raise a draft PO straight from accepted reorder suggestions."""
+    items = payload.get("items") or []
+    if not items:
+        raise ValueError("select at least one suggested product")
+    payload = {
+        "branch_id": payload["branch_id"], "supplier_id": payload["supplier_id"],
+        "lines": [{"product_id": item["product_id"],
+                   "quantity": item["quantity"],
+                   "unit_cost": item.get("unit_cost") or 0} for item in items],
+        "notes": payload.get("notes") or "Raised from reorder suggestions",
+    }
+    return await create_purchase_order(db, tenant_id, payload, device_id)
