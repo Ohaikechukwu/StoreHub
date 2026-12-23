@@ -28,7 +28,9 @@ services:
     mem_limit: 256m
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-superstore-local-only}"]
     ports:
-      - "127.0.0.1:6380:6379"
+      # 6380 is squatted by an unrelated container on this host; the compose
+      # network uses redis:6379 internally, so only host tooling cares.
+      - "127.0.0.1:6381:6379"
     volumes:
       - superstore-redis:/data
     healthcheck:
@@ -76,7 +78,9 @@ services:
       SENDGRID_FROM_EMAIL: ${SENDGRID_FROM_EMAIL:-}
     command: ["sh", "-c", "python -m app.db.bootstrap && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     ports:
-      - "127.0.0.1:8000:8000"
+      # Host ports 8000/8001 are squatted by an unrelated Kong container; the
+      # container still listens on 8000, only the host-side mapping moved.
+      - "127.0.0.1:8010:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
       interval: 5s
