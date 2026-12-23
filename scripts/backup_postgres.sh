@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Encrypted PostgreSQL backup with retention.
 #
-# The database contains patient PII and clinical records, so dumps are never
+# The database contains personal and financial records, so dumps are never
 # written to disk in plaintext: pg_dump streams straight into GPG encryption.
 # Restore uses scripts/restore_postgres.sh, which decrypts with the recipient
 # key. KEEP THE PRIVATE KEY OFF THIS HOST (password manager / offline media) —

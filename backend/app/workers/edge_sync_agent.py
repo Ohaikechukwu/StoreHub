@@ -194,9 +194,9 @@ def put_file(upload_url: str, path: Path, headers: dict[str, str]) -> None:
     """Upload without loading a potentially large PostgreSQL dump into memory."""
     target = urlsplit(upload_url)
     if target.scheme != "https":
-        # The dump contains the full local customer/clinical dataset. A
-        # compromised exchange response must not be able to downgrade the
-        # upload to plaintext by supplying an http:// URL.
+        # The dump contains the full local customer dataset. A compromised
+        # exchange response must not be able to downgrade the upload to
+        # plaintext by supplying an http:// URL.
         raise ValueError("backup upload URL must use https")
     connection_type = http.client.HTTPSConnection
     connection = connection_type(target.hostname, target.port, timeout=120)

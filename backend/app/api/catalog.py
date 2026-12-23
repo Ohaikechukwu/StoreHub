@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import authorize, create_default_roles, require_permission
@@ -13,7 +13,7 @@ from app.core.licensing import (LICENSED_MODULES, get_licensed_modules,
 from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
 from app.models.catalog import Product, ProductCategory, ProductPriceHistory
-from app.models.organization import Branch, Employee, Tenant, TenantSettings
+from app.models.organization import Branch, Tenant, TenantSettings
 from app.models.licensing import LicensePlan
 from app.schemas.catalog import (
     BranchCreate,
@@ -21,7 +21,6 @@ from app.schemas.catalog import (
     ProductCategoryUpdate,
     ProductCreate,
     ProductImport,
-    ProductServiceAreaBulkUpdate,
     ProductUpdate,
     TenantCreate,
     TenantSettingsUpdate,
@@ -58,14 +57,13 @@ def product_response(item: Product) -> dict:
             "manufacturer": item.manufacturer,
             "generic_name": item.generic_name, "strength": item.strength,
             "dosage_form": item.dosage_form, "pack_description": item.pack_description,
-            "barcode": item.barcode, "category": item.category, "service_area": item.service_area, "unit": item.unit,
+            "barcode": item.barcode, "category": item.category, "unit": item.unit,
             "purchase_unit": item.purchase_unit,
             "purchase_unit_quantity": str(item.purchase_unit_quantity) if item.purchase_unit_quantity is not None else None,
             "selling_price": str(item.selling_price), "cost_price": str(item.cost_price),
             "pricing_method": item.pricing_method,
             "markup_value": str(item.markup_value) if item.markup_value is not None else None,
             "reorder_level": item.reorder_level, "reorder_max": item.reorder_max,
-            "controlled": item.controlled,
             "active": item.active, "pos_enabled": item.pos_enabled}
 
 
@@ -303,14 +301,6 @@ async def list_products(query: str | None = None, category: str | None = None,
     """
     await authorize(db, actor, "catalog.product.read")
     filters = [Product.tenant_id == actor.tenant_id]
-    employee = await db.scalar(select(Employee).where(Employee.tenant_id == actor.tenant_id,
-                                                       Employee.user_id == actor.user_id,
-                                                       Employee.active.is_(True)))
-    department = (employee.department or "").lower() if employee else ""
-    area = next((item for item in ("pharmacy", "hospital", "laboratory", "lab", "store")
-                 if item in department), None)
-    if area:
-        filters.append(Product.service_area == ("laboratory" if area == "lab" else area))
     if not include_inactive:
         filters.append(Product.active.is_(True))
     if category and category != "all":
@@ -325,63 +315,6 @@ async def list_products(query: str | None = None, category: str | None = None,
         Product.name, Product.sku).offset(offset).limit(limit))).all()
     return {"items": [product_response(item) for item in products], "total": int(total or 0),
             "limit": limit, "offset": offset, "has_more": offset + len(products) < int(total or 0)}
-
-
-@router.get("/products/service-area-summary")
-async def service_area_summary(actor: CurrentActor = Depends(current_actor),
-                               db: AsyncSession = Depends(get_db)):
-    """Show classification counts so administrators can complete migration safely."""
-    await authorize(db, actor, "catalog.product.read")
-    rows = (await db.execute(select(Product.service_area, func.count(Product.id)).where(
-        Product.tenant_id == actor.tenant_id).group_by(Product.service_area))).all()
-    counts = {str(area or "unclassified"): int(count) for area, count in rows}
-    return {"counts": counts, "total": sum(counts.values()),
-            "needs_review": counts.get("store", 0)}
-
-
-@router.post("/products/service-area")
-async def classify_products(data: ProductServiceAreaBulkUpdate,
-                            actor: CurrentActor = Depends(current_actor),
-                            db: AsyncSession = Depends(get_db)):
-    """Explicitly classify existing products; every change is audited."""
-    await authorize(db, actor, "catalog.product.update")
-    products = (await db.scalars(select(Product).where(
-        Product.tenant_id == actor.tenant_id, Product.id.in_(data.product_ids)))).all()
-    if len(products) != len(set(data.product_ids)):
-        raise HTTPException(404, "one or more products were not found in this tenant")
-    for product in products:
-        previous = product.service_area
-        product.service_area = data.service_area
-        await audit(db, actor.tenant_id, "product.service_area_changed", "product", str(product.id),
-                    {"from": previous, "to": data.service_area}, str(actor.user_id))
-    await db.commit()
-    return {"updated": len(products), "service_area": data.service_area}
-
-
-@router.post("/products/service-area/auto-classify")
-async def auto_classify_service_area(assume_all_drugs: bool = Query(default=False),
-                                     actor: CurrentActor = Depends(current_actor),
-                                     db: AsyncSession = Depends(get_db)):
-    """Classify only legacy products that have never been assigned an area.
-
-    A product's category is not its operational workspace.  In particular, a
-    pharmacy-category item may intentionally be sold by the Store team, so a
-    bulk helper must never overwrite an existing Store/Pharmacy/Lab decision.
-    """
-    await authorize(db, actor, "catalog.product.update")
-    filters = [Product.tenant_id == actor.tenant_id, Product.service_area.is_(None)]
-    if not assume_all_drugs:
-        filters.append(func.lower(func.coalesce(Product.category, "")).in_([
-            "pharmacy", "drug", "drugs", "medicine", "medicines"
-        ]))
-    result = await db.execute(update(Product).where(*filters).values(service_area="pharmacy"))
-    updated = int(result.rowcount or 0)
-    await audit(db, actor.tenant_id, "product.service_area_bulk_changed", "product_catalogue",
-                str(actor.tenant_id), {"updated": updated, "to": "pharmacy",
-                "rule": "unclassified_all_drugs" if assume_all_drugs else "unclassified_category"}, str(actor.user_id))
-    await db.commit()
-    return {"updated": updated, "service_area": "pharmacy",
-            "rule": "unclassified_all_drugs" if assume_all_drugs else "unclassified_category"}
 
 
 @router.get("/product-categories")
@@ -505,10 +438,10 @@ async def import_products(data: ProductImport, db: AsyncSession = Depends(get_db
 def product_audit_snapshot(product: Product) -> dict:
     return {
         "stock_code": product.sku, "name": product.name,
-        "active": product.active, "service_area": product.service_area,
+        "active": product.active,
         "category": product.category, "generic_name": product.generic_name,
         "strength": product.strength, "dosage_form": product.dosage_form,
-        "unit": product.unit, "controlled": product.controlled,
+        "unit": product.unit,
         "pos_enabled": product.pos_enabled,
         "selling_price": str(product.selling_price), "cost_price": str(product.cost_price),
     }

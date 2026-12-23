@@ -31,7 +31,6 @@ from app.models.edge import (
     StoreNodeBackup,
     StoreNodeRelease,
 )
-from app.models.hospital import Bed, DiagnosticTest, Ward
 from app.models.inventory import ProductBatch, StockBalance
 from app.models.organization import Branch, Tenant, TenantSettings
 from app.models.purchasing import Supplier
@@ -392,13 +391,6 @@ async def bootstrap_store_node(node: Annotated[StoreNode, Depends(current_store_
         StockBalance.tenant_id == node.tenant_id, StockBalance.branch_id.in_(branch_ids)))).all()
     batches = (await db.scalars(select(ProductBatch).where(
         ProductBatch.tenant_id == node.tenant_id, ProductBatch.branch_id.in_(branch_ids)))).all()
-    wards = (await db.scalars(select(Ward).where(
-        Ward.tenant_id == node.tenant_id, Ward.branch_id.in_(branch_ids)))).all()
-    ward_ids = [item.id for item in wards]
-    beds = (await db.scalars(select(Bed).where(
-        Bed.tenant_id == node.tenant_id, Bed.ward_id.in_(ward_ids)))).all() if ward_ids else []
-    diagnostic_tests = (await db.scalars(select(DiagnosticTest).where(
-        DiagnosticTest.tenant_id == node.tenant_id, DiagnosticTest.department == "laboratory"))).all()
     return {
         "schema_version": 1,
         "tenant": {"id": str(tenant.id), "name": tenant.name, "slug": tenant.slug,
@@ -419,7 +411,7 @@ async def bootstrap_store_node(node: Annotated[StoreNode, Depends(current_store_
                     "user_attributes": user.attributes or {}} for user, membership in users],
         "products": [{"id": str(item.id), "sku": item.sku, "barcode": item.barcode,
                       "name": item.name, "manufacturer": item.manufacturer,
-                      "category": item.category, "service_area": item.service_area, "unit": item.unit,
+                      "category": item.category, "unit": item.unit,
                       "selling_price": str(item.selling_price), "cost_price": str(item.cost_price),
                       "reorder_level": item.reorder_level, "active": item.active,
                       "pos_enabled": item.pos_enabled} for item in products],
@@ -435,16 +427,6 @@ async def bootstrap_store_node(node: Annotated[StoreNode, Depends(current_store_
                              "product_id": str(item.product_id), "batch_number": item.batch_number,
                              "expiry_date": item.expiry_date.isoformat() if item.expiry_date else None,
                              "quantity": str(item.quantity), "unit_cost": str(item.unit_cost)} for item in batches],
-        "wards": [{"id": str(item.id), "branch_id": str(item.branch_id), "name": item.name,
-                   "ward_type": item.ward_type, "active": item.active} for item in wards],
-        "beds": [{"id": str(item.id), "ward_id": str(item.ward_id),
-                  "bed_number": item.bed_number, "status": item.status} for item in beds],
-        "diagnostic_tests": [{"id": str(item.id), "code": item.code, "name": item.name,
-                              "specimen_type": item.specimen_type,
-                              "standard_price": str(item.standard_price),
-                              "turnaround_hours": item.turnaround_hours,
-                              "result_template": item.result_template, "active": item.active}
-                             for item in diagnostic_tests],
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 

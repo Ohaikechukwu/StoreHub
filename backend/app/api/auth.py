@@ -36,7 +36,6 @@ from app.schemas.auth import (
     PasswordChange,
     PasswordResetConfirm,
     PasswordResetRequest,
-    PortalActivationConfirm,
     PermissionCreate,
     RoleCreate,
     RolePermissionUpdate,
@@ -602,21 +601,6 @@ async def confirm_password_reset(data: PasswordResetConfirm, db: AsyncSession = 
                      success=True, ip_address=None, reason=None))
     await db.commit()
     return {"status": "password_reset"}
-
-
-@router.post("/patient-portal/activate")
-async def activate_patient_portal(data: PortalActivationConfirm,
-                                  db: AsyncSession = Depends(get_db)):
-    """Consume a one-time patient-portal activation link and set the patient's password."""
-    user = await consume_security_token(db, data.token, "portal_activation")
-    if not user or not user.active or not user.patient_id:
-        raise HTTPException(400, "invalid or expired patient portal activation link")
-    await reset_password(db, user, data.new_password)
-    await verify_email(db, user)
-    db.add(AuthEvent(user_id=user.id, tenant_id=None, event_type="patient_portal_activated",
-                     success=True, ip_address=None, reason=None))
-    await db.commit()
-    return {"status": "patient_portal_activated"}
 
 
 @router.post("/email/verification/request", response_model=SecurityTokenResponse)

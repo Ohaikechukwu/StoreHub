@@ -84,7 +84,6 @@ class SupplierInvoiceItem(BaseModel):
     purchase_unit: str | None = Field(default=None, max_length=20)
     purchase_unit_quantity: Decimal | None = Field(default=None, gt=0)
     reorder_level: int = Field(default=0, ge=0)
-    controlled: bool = False
     batch_number: str | None = Field(default=None, max_length=100)
     expiry_date: date | None = None
 

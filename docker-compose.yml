@@ -56,7 +56,6 @@ services:
       AUTO_CREATE_SCHEMA: "false"
       # JWT_SECRET, MFA/TENANT keys, METRICS_TOKEN etc. come from backend/.env
       # (env_file). Never hardcode secrets here — this map overrides env_file.
-      PATIENT_PORTAL_PAYMENT_SUCCESS_URL: https://super-store-ui-v1.vercel.app/patient-portal/invoices
       RATE_LIMIT_PER_MINUTE: "300"
       AUTH_RATE_LIMIT_PER_MINUTE: "120"
       SYNC_WORKER_INTERVAL_SECONDS: "5"

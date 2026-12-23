@@ -2,31 +2,19 @@ from datetime import date
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import authorize
-from app.core.licensing import require_module_access
 from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
-from app.models.user import TenantMembership
 from app.services.dashboard import (management_dashboard, normalise_period, staff_dashboard,
                                     tenant_reporting_context)
-from app.services.reports import (accounting_report, hospital_report, inventory_report,
-                                  pharmacy_report, purchasing_report, sales_report,
+from app.services.reports import (accounting_report, inventory_report,
+                                  purchasing_report, sales_report,
                                   cash_reconciliation_report, stock_movement_report,
                                   aged_ledger_report)
 
 router = APIRouter(prefix="/reports", tags=["reports"])
-
-
-async def require_report_module(db: AsyncSession, actor: CurrentActor, module: str) -> None:
-    membership = await db.scalar(select(TenantMembership).where(
-        TenantMembership.tenant_id == actor.tenant_id,
-        TenantMembership.user_id == actor.user_id,
-        TenantMembership.active.is_(True)))
-    await require_module_access(db, actor.tenant_id, module, membership,
-                                actor.is_platform_super_admin)
 
 
 async def _can(db: AsyncSession, actor: CurrentActor, permission: str) -> bool:
@@ -124,24 +112,6 @@ async def stock_movements(start: date | None = None, end: date | None = None,
     period_start, period_end, reporting_timezone = await report_period(db, actor, start, end)
     return await stock_movement_report(db, actor.tenant_id, period_start, period_end,
                                        branch_id, reporting_timezone, limit)
-
-
-@router.get("/pharmacy")
-async def pharmacy(start: date | None = None, end: date | None = None,
-                   actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
-    await require_report_module(db, actor, "pharmacy")
-    await authorize(db, actor, "reports.read")
-    period_start, period_end, reporting_timezone = await report_period(db, actor, start, end)
-    return await pharmacy_report(db, actor.tenant_id, period_start, period_end, reporting_timezone)
-
-
-@router.get("/hospital")
-async def hospital(start: date | None = None, end: date | None = None,
-                  actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
-    await require_report_module(db, actor, "hospital")
-    await authorize(db, actor, "reports.read")
-    period_start, period_end, reporting_timezone = await report_period(db, actor, start, end)
-    return await hospital_report(db, actor.tenant_id, period_start, period_end, reporting_timezone)
 
 
 @router.get("/purchasing")

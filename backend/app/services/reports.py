@@ -11,8 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import Payable, Receivable
 from app.models.catalog import Product
-from app.models.clinical import ControlledDrugLog, Dispense, InsuranceClaim, Prescription
-from app.models.hospital import Admission, Bed, ClinicalInvoice, LabOrder, RadiologyOrder
 from app.models.inventory import ProductBatch, StockBalance, StockMovement
 from app.models.purchasing import PurchaseOrder
 from app.models.sales import CashSession, Payment, Sale, SaleLine, SaleReturn, SaleReturnLine
@@ -258,79 +256,6 @@ async def inventory_report(db: AsyncSession, tenant_id: uuid.UUID,
          "branch_id": str(batch.branch_id), "batch_number": batch.batch_number,
          "expiry_date": batch.expiry_date.isoformat() if batch.expiry_date else None,
          "quantity": str(batch.quantity)} for batch, product in batches]}
-
-
-async def pharmacy_report(db: AsyncSession, tenant_id: uuid.UUID,
-                          start: date | None = None, end: date | None = None,
-                          reporting_timezone: ZoneInfo = ZoneInfo("Africa/Lagos")) -> dict[str, Any]:
-    lower, upper = _bounds(start, end, reporting_timezone)
-    prescription_filters = [Prescription.tenant_id == tenant_id]
-    dispense_filters = [Dispense.tenant_id == tenant_id]
-    controlled_filters = [ControlledDrugLog.tenant_id == tenant_id]
-    if lower:
-        prescription_filters.append(Prescription.created_at >= lower)
-        dispense_filters.append(Dispense.created_at >= lower)
-        controlled_filters.append(ControlledDrugLog.created_at >= lower)
-    if upper:
-        prescription_filters.append(Prescription.created_at <= upper)
-        dispense_filters.append(Dispense.created_at <= upper)
-        controlled_filters.append(ControlledDrugLog.created_at <= upper)
-    prescriptions = await db.scalar(select(func.count(Prescription.id)).where(*prescription_filters))
-    dispensed = await db.scalar(select(func.count(Dispense.id)).where(*dispense_filters))
-    awaiting = await db.scalar(select(func.count(Prescription.id)).where(
-        Prescription.tenant_id == tenant_id, Prescription.status == "active"))
-    claims = (await db.execute(select(InsuranceClaim.status, func.count(InsuranceClaim.id),
-        func.coalesce(func.sum(InsuranceClaim.amount), 0)).where(
-            InsuranceClaim.tenant_id == tenant_id).group_by(InsuranceClaim.status))).all()
-    controlled = await db.scalar(select(func.count(ControlledDrugLog.id)).where(*controlled_filters))
-    return {"prescriptions": int(prescriptions or 0), "dispenses": int(dispensed or 0),
-            "awaiting_dispense": int(awaiting or 0), "controlled_drug_entries": int(controlled or 0),
-            "claims": [{"status": status, "count": int(count), "amount": str(amount or 0)}
-                       for status, count, amount in claims]}
-
-
-async def hospital_report(db: AsyncSession, tenant_id: uuid.UUID,
-                          start: date | None = None, end: date | None = None,
-                          reporting_timezone: ZoneInfo = ZoneInfo("Africa/Lagos")) -> dict[str, Any]:
-    lower, upper = _bounds(start, end, reporting_timezone)
-    admissions = await db.scalar(select(func.count(Admission.id)).where(
-        Admission.tenant_id == tenant_id, Admission.status == "admitted"))
-    admission_filters = [Admission.tenant_id == tenant_id]
-    if lower:
-        admission_filters.append(Admission.admitted_at >= lower)
-    if upper:
-        admission_filters.append(Admission.admitted_at <= upper)
-    admitted_in_period = await db.scalar(select(func.count(Admission.id)).where(*admission_filters))
-    discharged_filters = [Admission.tenant_id == tenant_id, Admission.discharged_at.is_not(None)]
-    if lower:
-        discharged_filters.append(Admission.discharged_at >= lower)
-    if upper:
-        discharged_filters.append(Admission.discharged_at <= upper)
-    discharged_in_period = await db.scalar(select(func.count(Admission.id)).where(*discharged_filters))
-    beds = (await db.execute(select(Bed.status, func.count(Bed.id)).where(
-        Bed.tenant_id == tenant_id).group_by(Bed.status))).all()
-    labs = (await db.execute(select(LabOrder.status, func.count(LabOrder.id)).where(
-        LabOrder.tenant_id == tenant_id).group_by(LabOrder.status))).all()
-    radiology = (await db.execute(select(RadiologyOrder.status, func.count(RadiologyOrder.id)).where(
-        RadiologyOrder.tenant_id == tenant_id).group_by(RadiologyOrder.status))).all()
-    billed = await db.scalar(select(func.coalesce(func.sum(ClinicalInvoice.amount), 0)).where(
-        ClinicalInvoice.tenant_id == tenant_id))
-    collected = await db.scalar(select(func.coalesce(func.sum(ClinicalInvoice.paid_amount), 0)).where(
-        ClinicalInvoice.tenant_id == tenant_id))
-    pending_labs = await db.scalar(select(func.count(LabOrder.id)).where(
-        LabOrder.tenant_id == tenant_id,
-        LabOrder.status.in_(["ordered", "sample_collected", "in_progress", "result_entered"])))
-    pending_radiology = await db.scalar(select(func.count(RadiologyOrder.id)).where(
-        RadiologyOrder.tenant_id == tenant_id, RadiologyOrder.status.in_(["ordered", "in_progress"])))
-    return {"active_admissions": int(admissions or 0),
-            "admitted_in_period": int(admitted_in_period or 0),
-            "discharged_in_period": int(discharged_in_period or 0),
-            "pending_laboratory": int(pending_labs or 0), "pending_radiology": int(pending_radiology or 0),
-            "beds_by_status": [{"status": status, "count": int(count)} for status, count in beds],
-            "laboratory_by_status": [{"status": status, "count": int(count)} for status, count in labs],
-            "radiology_by_status": [{"status": status, "count": int(count)} for status, count in radiology],
-            "billing": {"billed": str(billed or 0), "collected": str(collected or 0),
-                        "outstanding": str((billed or 0) - (collected or 0))}}
 
 
 async def purchasing_report(db: AsyncSession, tenant_id: uuid.UUID,

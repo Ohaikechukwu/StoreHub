@@ -67,10 +67,8 @@ class Settings(BaseSettings):
     stripe_webhook_secret: str = ""
     license_payment_success_url: str = "http://localhost:3000/billing/status"
     license_payment_cancel_url: str = "http://localhost:3000/subscribe"
-    patient_portal_activation_url: str = "http://localhost:3000/patient-portal/activate"
     password_reset_url: str = "http://localhost:3000/reset-password"
     email_verification_url: str = "http://localhost:3000/verify-email"
-    patient_portal_payment_success_url: str = "http://localhost:3000/patient-portal/invoices"
     # Communication-provider secrets belong to the deployment, never to a
     # tenant's settings record.  Tenants may choose from providers that this
     # deployment has explicitly configured.

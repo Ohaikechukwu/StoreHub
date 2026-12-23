@@ -12,13 +12,13 @@ from app.models.licensing import TenantModuleLicense
 from app.models.user import TenantMembership
 
 # These are the operational workspaces.  They remain independently switchable
-# so a tenant can, for example, run Hospital and Pharmacy while hiding retail
-# Store screens, but each workspace must now be covered by a tenant licence.
+# so a tenant can, for example, run Accounting while hiding retail Store
+# screens, but each workspace must now be covered by a tenant licence.
 CORE_MODULES = frozenset({"store", "inventory", "stock", "accounting"})
 
 # Keep this name for the existing billing API and data contracts.  There are
 # no unlicensed workspaces: every product module is an entitlement.
-CLINICAL_MODULES = frozenset({"pharmacy", "hospital", "laboratory"})
+CLINICAL_MODULES = frozenset()
 ALL_MODULES = CORE_MODULES | CLINICAL_MODULES
 LICENSED_MODULES = ALL_MODULES
 

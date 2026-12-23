@@ -69,4 +69,4 @@ if (( failures )); then
   exit 1
 fi
 
-printf '\nProduction preflight passed. Complete the human sign-offs in docs/CLINICAL_GO_LIVE_RUNBOOK.md.\n'
+printf '\nProduction preflight passed.\n'

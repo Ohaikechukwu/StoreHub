@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.audit import AuditEvent
-from app.models.security import AuthEvent, ClinicalAccessEvent
+from app.models.security import AuthEvent
 from app.models.sync import SyncOutbox
 
 logger = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ async def prune_events() -> dict[str, int]:
         expired_audit_ids = select(AuditEvent.id).where(AuditEvent.created_at < cutoff)
         result = await db.execute(delete(SyncOutbox).where(SyncOutbox.event_id.in_(expired_audit_ids)))
         counts[SyncOutbox.__tablename__] = result.rowcount or 0
-        for model in (AuditEvent, AuthEvent, ClinicalAccessEvent):
+        for model in (AuditEvent, AuthEvent):
             result = await db.execute(delete(model).where(model.created_at < cutoff))
             counts[model.__tablename__] = result.rowcount or 0
         await db.commit()

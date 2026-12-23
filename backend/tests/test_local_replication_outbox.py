@@ -24,4 +24,4 @@ def test_local_node_rejects_commands_outside_its_assigned_branch():
 
 
 def test_cloud_reference_changes_are_eligible_for_store_refresh():
-    assert {"product", "product_catalogue", "cash_point_set", "tenant_membership", "ward", "bed"} <= _EDGE_REFERENCE_ENTITY_TYPES
+    assert {"product", "product_catalogue", "cash_point_set", "tenant_membership"} <= _EDGE_REFERENCE_ENTITY_TYPES

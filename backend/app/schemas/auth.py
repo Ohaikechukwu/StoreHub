@@ -10,7 +10,6 @@ from app.schemas.security import (
     EmailVerificationConfirm,
     PasswordResetConfirm,
     PasswordResetRequest,
-    PortalActivationConfirm,
 )
 
 
@@ -59,4 +58,4 @@ __all__ = ["CompanyCreate", "LoginRequest", "SignupRequest", "TokenResponse",
            "MembershipUpdate", "PasswordChange", "StaffInvite", "RoleCreate",
            "PermissionCreate", "RolePermissionUpdate"]
 __all__.extend(["EmailVerificationConfirm", "PasswordResetConfirm", "PasswordResetRequest",
-                "PortalActivationConfirm", "SecurityTokenResponse"])
+                "SecurityTokenResponse"])

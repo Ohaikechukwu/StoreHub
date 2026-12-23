@@ -60,13 +60,3 @@ class AuthEvent(UUIDAuditMixin, Base):
     success: Mapped[bool] = mapped_column(default=False)
     reason: Mapped[str | None] = mapped_column(String(240), nullable=True)
 
-
-class ClinicalAccessEvent(UUIDAuditMixin, Base):
-    __tablename__ = "clinical_access_events"
-    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
-    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
-    actor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
-    action: Mapped[str] = mapped_column(String(40))
-    purpose: Mapped[str | None] = mapped_column(String(240), nullable=True)
-    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    fields_accessed: Mapped[str | None] = mapped_column(Text, nullable=True)

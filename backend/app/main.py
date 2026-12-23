@@ -17,9 +17,7 @@ from app.api.purchasing import router as purchasing_router
 from app.api.pos import router as pos_router
 from app.api.employees import router as employees_router
 from app.api.accounting import router as accounting_router
-from app.api.clinical import router as clinical_router
 from app.api.store import router as store_router
-from app.api.hospital import router as hospital_router
 from app.api.reports import router as reports_router
 from app.api.platform import router as platform_router
 from app.api.billing import router as billing_router
@@ -106,9 +104,7 @@ app.include_router(employees_router, prefix="/api/v1")
 app.include_router(accounting_router, prefix="/api/v1")
 app.include_router(payroll_router, prefix="/api/v1")
 app.include_router(edge_router, prefix="/api/v1")
-app.include_router(clinical_router, prefix="/api/v1")
 app.include_router(store_router, prefix="/api/v1")
-app.include_router(hospital_router, prefix="/api/v1")
 app.include_router(reports_router, prefix="/api/v1")
 app.include_router(platform_router, prefix="/api/v1")
 app.include_router(billing_router, prefix="/api/v1")

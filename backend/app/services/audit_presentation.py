@@ -34,7 +34,7 @@ VERBS = {
     "reversed": "reversed", "voided": "voided", "refunded": "refunded",
     "locked": "locked", "unlocked": "unlocked", "suspended": "suspended",
     "reactivated": "reactivated", "created_from_invoice": "created from an invoice",
-    "service_area_changed": "changed the service area of", "status_changed": "changed the status of",
+    "status_changed": "changed the status of",
     "invoice_started": "started the supplier invoice for", "invoice_updated": "updated the supplier invoice for",
     "invoice_item_added": "added an invoice item to", "invoice_item_removed": "removed an invoice item from",
     "invoice_posted": "posted the supplier invoice for", "rolled_back_to_draft": "returned to draft",
@@ -87,7 +87,7 @@ async def describe_audit_events(db: AsyncSession, events: list[AuditEvent], *, a
     zones = {row.tenant_id: row.timezone for row in (await db.scalars(
         select(TenantSettings).where(TenantSettings.tenant_id.in_(tenant_ids))
     )).all()}
-    names, product_areas = {}, {}
+    names = {}
     # Batch lookups by entity kind; never query a record outside these tenants
     # or use a record from one tenant to describe an event from another.
     for kind, (model, attribute) in ENTITY_NAMES.items():
@@ -101,8 +101,6 @@ async def describe_audit_events(db: AsyncSession, events: list[AuditEvent], *, a
         for row in rows:
             key = (row.tenant_id, kind, row.id)
             names[key] = getattr(row, attribute)
-            if kind == "product":
-                product_areas[key] = row.service_area
     tenants = (await db.scalars(select(Tenant).where(Tenant.id.in_(tenant_ids)))).all()
     for tenant in tenants:
         names[(tenant.id, "tenant", tenant.id)] = tenant.name
@@ -119,9 +117,6 @@ async def describe_audit_events(db: AsyncSession, events: list[AuditEvent], *, a
         name = _recorded_name(event) or names.get(key)
         before, after = _data(event.before_data), _data(event.after_data)
         kind = event.entity_type.replace("_", " ")
-        area = after.get("service_area") or before.get("service_area") or product_areas.get(key)
-        if event.entity_type == "product" and area == "pharmacy":
-            kind = "drug"
         subject = f'the {kind} “{name}”' if name else f"the {kind} (record {event.entity_id})"
         suffix = event.action.partition(".")[2] or event.action
         verb = VERBS.get(suffix)

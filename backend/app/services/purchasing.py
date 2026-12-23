@@ -264,7 +264,7 @@ async def create_stock_upload_order(db: AsyncSession, tenant_id: uuid.UUID,
             product = Product(tenant_id=tenant_id, sku=sku, name=name,
                               selling_price=money(item.get("selling_price") or 0),
                               cost_price=money(item.get("unit_cost") or 0),
-                              category=category.name, service_area="store", unit="unit",
+                              category=category.name, unit="unit",
                               pos_enabled=False)
             db.add(product)
             await db.flush()
@@ -516,7 +516,6 @@ async def add_supplier_invoice_item(db: AsyncSession, tenant_id: uuid.UUID, orde
             "pricing_method": pricing_method,
             "markup_value": markup_value,
             "reorder_level": payload.get("reorder_level", 0),
-            "controlled": bool(payload.get("controlled", False)),
             "active": True,
             "pos_enabled": False,
         }

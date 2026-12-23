@@ -88,8 +88,7 @@ def test_unknown_policy_operator_is_denied():
 
 def test_permission_catalog_contains_core_domains():
     assert "inventory.receive" in PERMISSIONS
-    assert "pharmacy.dispense.controlled" in PERMISSIONS
-    assert "hospital.patients.read" in PERMISSIONS
+    assert "sales.create" in PERMISSIONS
 
 
 def test_cashier_roles_can_load_their_branch_selector():

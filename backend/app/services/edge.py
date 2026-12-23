@@ -16,19 +16,10 @@ from app.core.request_context import set_audit_actor
 from app.core.security import CurrentActor
 from app.db.session import get_db
 from app.models.catalog import Product
-from app.models.clinical import (
-    Encounter,
-    InsuranceClaim,
-    PharmacyInvoice,
-    Prescription,
-    PrescriptionLine,
-)
 from app.models.edge import StoreNode
-from app.models.hospital import Admission, Bed, ClinicalInvoice, LabOrder, RadiologyOrder, Ward
 from app.models.purchasing import PurchaseOrder
 from app.models.sales import CashSession, Sale
 from app.models.user import TenantMembership, User
-from app.services.hospital import clinical_invoice_branch_ids
 from app.services.pos import close_cash_session, open_cash_session
 from app.services.sync import execute_command
 
@@ -89,9 +80,7 @@ def command_branch_ids(command_type: str, payload: dict) -> list[str]:
         return [str(payload.get("source_branch_id")), str(payload.get("destination_branch_id"))]
     if command_type in {
         "cash_session.open", "inventory.receive", "inventory.count", "sale.create",
-        "purchasing.create", "purchasing.invoice_draft.create", "clinical.patient.create", "clinical.encounter.create",
-        "hospital.ward.create",
-        "clinical.dispense.create",
+        "purchasing.create", "purchasing.invoice_draft.create",
     }:
         return [str(payload.get("branch_id"))]
     return []
@@ -131,12 +120,6 @@ async def apply_edge_command(db: AsyncSession, node: StoreNode, command_type: st
     if not isinstance(payload, dict) or not isinstance(actor_user_id, str):
         raise ValueError("edge command envelope is malformed")
     declared_branches = command_branch_ids(command_type, payload)
-    if command_type == "hospital.hmo_settings.update":
-        branch_scope = envelope.get("branch_ids")
-        declared_branches = [str(branch_id) for branch_id in branch_scope] if isinstance(branch_scope, list) else []
-    if command_type == "hospital.lab_catalog.create":
-        branch_scope = envelope.get("branch_ids")
-        declared_branches = [str(branch_id) for branch_id in branch_scope] if isinstance(branch_scope, list) else []
     if not declared_branches or any(branch == "None" for branch in declared_branches):
         if command_type == "cash_session.close":
             session = await db.get(CashSession, uuid.UUID(str(payload.get("cash_session_id"))))
@@ -151,63 +134,6 @@ async def apply_edge_command(db: AsyncSession, node: StoreNode, command_type: st
         }:
             order = await db.get(PurchaseOrder, uuid.UUID(str(payload.get("order_id"))))
             declared_branches = [str(order.branch_id)] if order else []
-        elif command_type == "clinical.prescription.create":
-            encounter = await db.get(Encounter, uuid.UUID(str(payload.get("encounter_id"))))
-            declared_branches = [str(encounter.branch_id)] if encounter and encounter.branch_id else []
-        elif command_type == "clinical.insurance_claim.create":
-            prescription = await db.get(Prescription, uuid.UUID(str(payload.get("prescription_id"))))
-            encounter = await db.get(Encounter, prescription.encounter_id) if prescription and prescription.encounter_id else None
-            declared_branches = [str(encounter.branch_id)] if encounter and encounter.branch_id else []
-        elif command_type == "clinical.insurance_claim.update":
-            claim = await db.get(InsuranceClaim, uuid.UUID(str(payload.get("claim_id"))))
-            prescription = await db.get(Prescription, claim.prescription_id) if claim and claim.prescription_id else None
-            encounter = await db.get(Encounter, prescription.encounter_id) if prescription and prescription.encounter_id else None
-            declared_branches = [str(encounter.branch_id)] if encounter and encounter.branch_id else []
-        elif command_type == "clinical.pharmacy_invoice.create":
-            prescription = await db.get(Prescription, uuid.UUID(str(payload.get("prescription_id"))))
-            encounter = await db.get(Encounter, prescription.encounter_id) if prescription and prescription.encounter_id else None
-            declared_branches = [str(encounter.branch_id)] if encounter and encounter.branch_id else []
-        elif command_type == "clinical.pharmacy_invoice.pay":
-            invoice = await db.get(PharmacyInvoice, uuid.UUID(str(payload.get("invoice_id"))))
-            prescription = await db.get(Prescription, invoice.prescription_id) if invoice and invoice.prescription_id else None
-            encounter = await db.get(Encounter, prescription.encounter_id) if prescription and prescription.encounter_id else None
-            declared_branches = [str(encounter.branch_id)] if encounter and encounter.branch_id else []
-        elif command_type == "hospital.admission.create":
-            bed = await db.get(Bed, uuid.UUID(str(payload.get("bed_id"))))
-            ward = await db.get(Ward, bed.ward_id) if bed else None
-            declared_branches = [str(ward.branch_id)] if ward and ward.tenant_id == node.tenant_id else []
-        elif command_type == "hospital.bed.create":
-            ward = await db.get(Ward, uuid.UUID(str(payload.get("ward_id"))))
-            declared_branches = [str(ward.branch_id)] if ward and ward.tenant_id == node.tenant_id else []
-        elif command_type in {"hospital.admission.discharge", "hospital.nursing_note.create"}:
-            admission = await db.get(Admission, uuid.UUID(str(payload.get("admission_id"))))
-            bed = await db.get(Bed, admission.bed_id) if admission else None
-            ward = await db.get(Ward, bed.ward_id) if bed else None
-            declared_branches = [str(ward.branch_id)] if ward and ward.tenant_id == node.tenant_id else []
-        elif command_type == "hospital.lab_order.create":
-            encounter = await db.get(Encounter, uuid.UUID(str(payload.get("encounter_id"))))
-            declared_branches = [str(encounter.branch_id)] if encounter and encounter.tenant_id == node.tenant_id and encounter.branch_id else []
-        elif command_type == "hospital.lab_order.result":
-            order = await db.get(LabOrder, uuid.UUID(str(payload.get("lab_order_id"))))
-            encounter = await db.get(Encounter, order.encounter_id) if order and order.encounter_id else None
-            declared_branches = [str(encounter.branch_id)] if encounter and encounter.tenant_id == node.tenant_id and encounter.branch_id else []
-        elif command_type == "hospital.radiology_order.create":
-            encounter = await db.get(Encounter, uuid.UUID(str(payload.get("encounter_id"))))
-            declared_branches = [str(encounter.branch_id)] if encounter and encounter.tenant_id == node.tenant_id and encounter.branch_id else []
-        elif command_type == "hospital.radiology_order.report":
-            order = await db.get(RadiologyOrder, uuid.UUID(str(payload.get("radiology_order_id"))))
-            encounter = await db.get(Encounter, order.encounter_id) if order and order.encounter_id else None
-            declared_branches = [str(encounter.branch_id)] if encounter and encounter.tenant_id == node.tenant_id and encounter.branch_id else []
-        elif command_type == "hospital.clinical_invoice.create":
-            declared_branches = await clinical_invoice_branch_ids(
-                db, node.tenant_id,
-                uuid.UUID(str(payload["encounter_id"])) if payload.get("encounter_id") else None,
-                uuid.UUID(str(payload["admission_id"])) if payload.get("admission_id") else None)
-        elif command_type == "hospital.clinical_invoice.pay":
-            invoice = await db.get(ClinicalInvoice, uuid.UUID(str(payload.get("invoice_id"))))
-            declared_branches = await clinical_invoice_branch_ids(
-                db, node.tenant_id, invoice.encounter_id if invoice else None,
-                invoice.admission_id if invoice else None)
         if not declared_branches:
             raise ValueError("edge command does not identify an assigned branch")
     if not set(declared_branches).issubset(set(node.branch_ids or [])):
@@ -228,42 +154,11 @@ async def apply_edge_command(db: AsyncSession, node: StoreNode, command_type: st
         "purchasing.invoice_draft.remove_line": "purchasing.create",
         "purchasing.invoice_draft.post": "purchasing.approve",
         "purchasing.invoice_draft.post_for_receipt": "purchasing.approve",
-        "clinical.patient.create": "hospital.patients.create",
-        "clinical.encounter.create": "hospital.encounters.manage",
-        "clinical.prescription.create": "pharmacy.prescriptions.create",
-        "clinical.dispense.create": "pharmacy.dispense",
-        "clinical.insurance_claim.create": "pharmacy.insurance.manage",
-        "clinical.insurance_claim.update": "pharmacy.insurance.manage",
-        "clinical.pharmacy_invoice.create": "pharmacy.billing.post",
-        "clinical.pharmacy_invoice.pay": "pharmacy.billing.post",
-        "hospital.admission.create": "hospital.admissions.manage",
-        "hospital.ward.create": "hospital.wards.manage",
-        "hospital.bed.create": "hospital.wards.manage",
-        "hospital.admission.discharge": "hospital.admissions.manage",
-        "hospital.nursing_note.create": "hospital.nursing.document",
-        "hospital.lab_order.create": "hospital.lab.order",
-        "hospital.lab_order.result": "hospital.lab.perform",
-        "hospital.radiology_order.create": "hospital.radiology.order",
-        "hospital.radiology_order.report": "hospital.radiology.perform",
-        "hospital.clinical_invoice.create": "hospital.billing.post",
-        "hospital.clinical_invoice.pay": "hospital.billing.post",
-        "hospital.hmo_settings.update": "hospital.billing.approve",
-        "hospital.lab_catalog.create": "hospital.lab.catalog.manage",
     }
     permission = permission_map.get(command_type)
     if not permission:
         raise ValueError(f"unsupported edge command type: {command_type}")
     await authorize(db, actor, permission, request=payload)
-    if command_type == "clinical.dispense.create":
-        prescription_lines = (await db.scalars(select(PrescriptionLine).where(
-            PrescriptionLine.prescription_id == uuid.UUID(str(payload["prescription_id"]))))).all()
-        product_ids = [line.product_id for line in prescription_lines]
-        controlled = await db.scalar(select(Product).where(
-            Product.id.in_(product_ids), Product.tenant_id == node.tenant_id,
-            Product.controlled.is_(True))) if product_ids else None
-        if controlled:
-            await authorize(db, actor, "pharmacy.dispense.controlled", request=payload)
-            await authorize(db, actor, "pharmacy.dispense.approve", request=payload)
     if (command_type == "purchasing.invoice_draft.add_line" and not payload.get("product_id")):
         await authorize(db, actor, "catalog.product.create", request=payload)
     if (command_type in {"purchasing.invoice_draft.post", "purchasing.invoice_draft.post_for_receipt"}
@@ -284,24 +179,6 @@ async def apply_edge_command(db: AsyncSession, node: StoreNode, command_type: st
                 Product.tenant_id == node.tenant_id, Product.id.in_(product_ids)))).all()
             if any(product.selling_price != requested_prices.get(product.id) for product in products):
                 await authorize(db, actor, "sales.price_override", request=payload)
-    if command_type == "clinical.encounter.create":
-        payload["provider_id"] = str(actor.user_id)
-    elif command_type == "clinical.prescription.create":
-        payload["prescriber_id"] = str(actor.user_id)
-    elif command_type == "clinical.dispense.create":
-        payload["dispenser_id"] = str(actor.user_id)
-    elif command_type == "hospital.admission.create":
-        payload["admitted_by"] = str(actor.user_id)
-    elif command_type == "hospital.nursing_note.create":
-        payload["nurse_id"] = str(actor.user_id)
-    elif command_type == "hospital.lab_order.create":
-        payload["ordered_by"] = str(actor.user_id)
-    elif command_type == "hospital.lab_order.result":
-        payload["result_by"] = str(actor.user_id)
-    elif command_type == "hospital.radiology_order.create":
-        payload["ordered_by"] = str(actor.user_id)
-    elif command_type == "hospital.radiology_order.report":
-        payload["performed_by"] = str(actor.user_id)
     set_audit_actor(actor.user_id)
     if command_type == "cash_session.open":
         return await open_cash_session(

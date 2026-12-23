@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import create_default_roles
 from app.models.catalog import Product
-from app.models.hospital import Bed, DiagnosticTest, Ward
 from app.models.inventory import ProductBatch, StockBalance
 from app.models.organization import Branch, Tenant, TenantSettings
 from app.models.purchasing import Supplier
@@ -60,7 +59,7 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
     for item in snapshot.get("products", []):
         db.add(Product(id=uuid.UUID(item["id"]), tenant_id=tenant_id, sku=item["sku"],
                        barcode=item.get("barcode"), name=item["name"], manufacturer=item.get("manufacturer"),
-                       category=item.get("category", "general"), service_area=item.get("service_area", "store"),
+                       category=item.get("category", "general"),
                        unit=item.get("unit", "unit"), selling_price=Decimal(item["selling_price"]),
                        cost_price=Decimal(item["cost_price"]), reorder_level=item.get("reorder_level", 0),
                        active=item.get("active", True), pos_enabled=item.get("pos_enabled", False)))
@@ -80,21 +79,6 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
                             batch_number=item["batch_number"],
                             expiry_date=date.fromisoformat(item["expiry_date"]) if item.get("expiry_date") else None,
                             quantity=Decimal(item["quantity"]), unit_cost=Decimal(item["unit_cost"])))
-    for item in snapshot.get("wards", []):
-        db.add(Ward(id=uuid.UUID(item["id"]), tenant_id=tenant_id,
-                    branch_id=uuid.UUID(item["branch_id"]), name=item["name"],
-                    ward_type=item.get("ward_type", "general"), active=item.get("active", True)))
-    for item in snapshot.get("beds", []):
-        db.add(Bed(id=uuid.UUID(item["id"]), tenant_id=tenant_id,
-                   ward_id=uuid.UUID(item["ward_id"]), bed_number=item["bed_number"],
-                   status=item.get("status", "available")))
-    for item in snapshot.get("diagnostic_tests", []):
-        db.add(DiagnosticTest(
-            id=uuid.UUID(item["id"]), tenant_id=tenant_id, code=item["code"], name=item["name"],
-            department="laboratory", specimen_type=item.get("specimen_type"),
-            standard_price=Decimal(item["standard_price"]), turnaround_hours=item.get("turnaround_hours"),
-            result_template=item.get("result_template"), active=item.get("active", True),
-        ))
     await db.flush()
 
 
@@ -179,9 +163,7 @@ async def refresh_reference_data(db: AsyncSession, snapshot: dict[str, Any]) -> 
             db.add(product)
         product.sku, product.barcode, product.name = item["sku"], item.get("barcode"), item["name"]
         product.manufacturer = item.get("manufacturer")
-        product.category, product.service_area, product.unit = (item.get("category", "general"),
-                                                                  item.get("service_area", "store"),
-                                                                  item.get("unit", "unit"))
+        product.category, product.unit = item.get("category", "general"), item.get("unit", "unit")
         product.selling_price, product.cost_price = Decimal(item["selling_price"]), Decimal(item["cost_price"])
         product.reorder_level, product.active, product.pos_enabled = (
             item.get("reorder_level", 0), item.get("active", True), item.get("pos_enabled", False))
@@ -209,35 +191,4 @@ async def refresh_reference_data(db: AsyncSession, snapshot: dict[str, Any]) -> 
             point.branch_id, point.number, point.active = (uuid.UUID(item["branch_id"]),
                                                             item["number"], item["active"])
 
-    for item in snapshot.get("wards", []):
-        ward = await db.get(Ward, uuid.UUID(item["id"]))
-        if not ward:
-            ward = Ward(id=uuid.UUID(item["id"]), tenant_id=tenant_id,
-                        branch_id=uuid.UUID(item["branch_id"]), name=item["name"])
-            db.add(ward)
-        ward.branch_id, ward.name = uuid.UUID(item["branch_id"]), item["name"]
-        ward.ward_type, ward.active = item.get("ward_type", "general"), item.get("active", True)
-
-    for item in snapshot.get("beds", []):
-        bed = await db.get(Bed, uuid.UUID(item["id"]))
-        if not bed:
-            bed = Bed(id=uuid.UUID(item["id"]), tenant_id=tenant_id,
-                      ward_id=uuid.UUID(item["ward_id"]), bed_number=item["bed_number"])
-            db.add(bed)
-        # Bed occupancy is transactional state.  A refresh may introduce a new
-        # bed or rename it, but must not overwrite a local admission's status.
-        bed.ward_id, bed.bed_number = uuid.UUID(item["ward_id"]), item["bed_number"]
-        if bed.status == "available":
-            bed.status = item.get("status", "available")
-    for item in snapshot.get("diagnostic_tests", []):
-        test = await db.get(DiagnosticTest, uuid.UUID(item["id"]))
-        if not test:
-            test = DiagnosticTest(id=uuid.UUID(item["id"]), tenant_id=tenant_id,
-                                  code=item["code"], name=item["name"])
-            db.add(test)
-        test.code, test.name, test.department = item["code"], item["name"], "laboratory"
-        test.specimen_type = item.get("specimen_type")
-        test.standard_price = Decimal(item["standard_price"])
-        test.turnaround_hours, test.result_template = item.get("turnaround_hours"), item.get("result_template")
-        test.active = item.get("active", True)
     await db.flush()

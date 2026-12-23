@@ -11,8 +11,8 @@ from app.schemas.platform import LicensePlanCreate
 def test_every_product_module_can_be_licensed():
     assert LICENSED_MODULES == ALL_MODULES
     assert normalize_licensed_modules(
-        ["Store", "inventory", "stock", "accounting", "Laboratory", "pharmacy", "hospital"]
-    ) == ["accounting", "hospital", "inventory", "laboratory", "pharmacy", "stock", "store"]
+        ["Store", "inventory", "stock", "accounting"]
+    ) == ["accounting", "inventory", "stock", "store"]
 
 
 def test_unknown_module_cannot_be_added_to_a_tenant_license():
@@ -30,8 +30,8 @@ def test_non_super_administrators_still_require_tenant_module_entitlement():
 
 def test_core_module_names_are_canonical_and_legacy_enabled_values_are_supported():
     assert CORE_MODULES == frozenset({"store", "inventory", "stock", "accounting"})
-    assert normalize_enabled_modules(["pos", "purchasing", "inventory", "reports", "hospital"]) == [
-        "accounting", "hospital", "inventory", "stock", "store",
+    assert normalize_enabled_modules(["pos", "purchasing", "inventory", "reports"]) == [
+        "accounting", "inventory", "stock", "store",
     ]
 
 

@@ -73,39 +73,6 @@ PERMISSIONS: dict[str, str] = {
     "cash_sessions.close": "Close cashier sessions",
     "sales.discount": "Apply discounts",
     "sales.price_override": "Override sale prices",
-    "pharmacy.prescriptions.read": "Read prescriptions",
-    "pharmacy.prescriptions.create": "Create prescriptions",
-    "pharmacy.dispense": "Dispense medicines",
-    "pharmacy.dispense.controlled": "Dispense controlled medicines",
-    "pharmacy.dispense.approve": "Approve controlled dispensing",
-    "pharmacy.batches.manage": "Manage medicine batches and expiry",
-    "pharmacy.insurance.manage": "Manage pharmacy insurance claims",
-    "pharmacy.billing.read": "Read pharmacy billing",
-    "pharmacy.billing.post": "Post pharmacy billing",
-    "hospital.patients.read": "Read patient records",
-    "hospital.patients.create": "Create patient records",
-    "hospital.patients.update": "Update patient records",
-    "patient.portal.access": "Access the patient self-service portal",
-    "hospital.encounters.read": "Read clinical encounters",
-    "hospital.encounters.manage": "Manage clinical encounters",
-    "hospital.prescriptions.create": "Create clinical prescriptions",
-    "hospital.appointments.read": "Read appointment bookings",
-    "hospital.appointments.manage": "Book, change and check in appointments",
-    "hospital.lab.read": "Read laboratory orders and results",
-    "hospital.lab.order": "Order laboratory tests",
-    "hospital.lab.catalog.manage": "Manage laboratory test catalog and prices",
-    "hospital.lab.perform": "Perform laboratory tests",
-    "hospital.lab.result.validate": "Validate laboratory results",
-    "hospital.lab.review": "Review laboratory results as the treating clinician",
-    "hospital.radiology.order": "Order radiology studies",
-    "hospital.radiology.perform": "Perform radiology studies",
-    "hospital.admissions.manage": "Manage admissions and discharges",
-    "hospital.wards.manage": "Manage wards and beds",
-    "hospital.nursing.document": "Document nursing care",
-    "hospital.billing.read": "Read hospital billing",
-    "hospital.billing.post": "Post hospital billing",
-    "hospital.billing.approve": "Approve hospital billing",
-    "hospital.records.export": "Export clinical records",
     # Capability codes: management operations previously gated by inline role
     # allowlists. Every new code is automatically granted to owner/admin and
     # platform roles via set(PERMISSIONS); custom roles may be granted them
@@ -123,7 +90,6 @@ PERMISSIONS: dict[str, str] = {
     "purchasing.orders.rollback": "Roll back posted purchase orders",
     "purchasing.invoice.post": "Post supplier invoices",
     "billing.purchase": "Purchase subscription licenses for the company",
-    "hospital.emergency_override": "Release a service for emergency care",
 }
 
 DEFAULT_ROLE_PERMISSIONS = {
@@ -147,8 +113,8 @@ def permission_prefixes(*prefixes: str) -> set[str]:
 
 
 # Management capabilities under the purchasing prefix: prefix-based grants
-# (store_manager, pharmacy_manager) must not pick these up automatically,
-# because under the previous inline role checks they were owner/admin-only.
+# (store_manager) must not pick these up automatically, because under the
+# previous inline role checks they were owner/admin-only.
 PURCHASING_MANAGEMENT_CAPABILITIES = {
     "purchasing.locked.read", "purchasing.orders.rollback", "purchasing.invoice.post",
 }
@@ -173,32 +139,6 @@ GLOBAL_ROLE_PERMISSIONS = {
                        "cash_sessions.open", "cash_sessions.close", "customers.read"},
     "inventory_clerk": {"inventory.read", "inventory.receive", "inventory.adjust",
                          "purchasing.read", "purchasing.receive", "catalog.product.create"},
-    "pharmacy_manager": permission_prefixes("catalog.", "inventory.", "sales.", "purchasing.",
-                                             "pharmacy.", "cash_sessions.", "reports.")
-    - PURCHASING_MANAGEMENT_CAPABILITIES | {"accounting.read"},
-    "pharmacist": {"pharmacy.prescriptions.read", "pharmacy.prescriptions.create",
-                    "pharmacy.dispense", "pharmacy.dispense.approve", "pharmacy.batches.manage",
-                    "inventory.read", "sales.create"},
-    "pharmacy_technician": {"pharmacy.prescriptions.read", "pharmacy.dispense", "inventory.read"},
-    "hospital_administrator": permission_prefixes("hospital.", "pharmacy.", "inventory.",
-                                                   "accounting.", "reports.", "users.", "payroll."),
-    "doctor": {"hospital.patients.read", "hospital.patients.create", "hospital.patients.update",
-               "catalog.branch.read",
-               "hospital.encounters.read", "hospital.encounters.manage", "hospital.prescriptions.create",
-               "hospital.appointments.read", "hospital.appointments.manage", "hospital.lab.read",
-               "hospital.lab.order", "hospital.lab.review", "hospital.radiology.order",
-               "hospital.emergency_override",
-               "pharmacy.prescriptions.create"},
-    "nurse": {"hospital.patients.read", "hospital.encounters.read", "hospital.nursing.document",
-              "catalog.branch.read",
-              "hospital.appointments.read", "hospital.appointments.manage", "hospital.lab.order",
-              "hospital.admissions.manage", "hospital.emergency_override"},
-    "laboratory_technician": {"hospital.patients.read", "hospital.lab.read", "hospital.lab.perform",
-                               "hospital.lab.result.validate"},
-    "radiology_technician": {"hospital.patients.read", "hospital.radiology.perform"},
-    "patient": {"patient.portal.access", "catalog.branch.read", "hospital.appointments.read"},
-    "hospital_billing_officer": {"hospital.patients.read", "hospital.billing.read",
-                                  "hospital.billing.post", "hospital.billing.approve", "accounting.read"},
 }
 
 
@@ -334,20 +274,17 @@ async def _evaluate(db: AsyncSession, actor: CurrentActor, permission_code: str,
         TenantMembership.active.is_(True)))
     if not membership:
         raise HTTPException(403, "active tenant membership required")
-    module = "laboratory" if permission_code.startswith("hospital.lab.") else next(
-        (name for name in ("pharmacy", "hospital") if permission_code.startswith(f"{name}.")), None)
-    if not module:
-        module = next((name for prefix, name in (
-            ("sales.", "store"), ("cash_sessions.", "store"), ("customers.", "store"), ("crm.", "store"),
-            ("purchasing.", "store"), ("inventory.", "inventory"),
-            ("catalog.product.", "store"),
-            ("accounting.", "accounting"), ("expenses.", "accounting"),
-            ("payroll.", "accounting"),
-            # Capability codes route to their feature module for licensing.
-            # users.* is core tenancy (staff administration is not a paid
-            # module); pos.* and billing.* belong to the retail module.
-            ("pos.", "store"), ("billing.", "store"),
-        ) if permission_code.startswith(prefix)), None)
+    module = next((name for prefix, name in (
+        ("sales.", "store"), ("cash_sessions.", "store"), ("customers.", "store"), ("crm.", "store"),
+        ("purchasing.", "store"), ("inventory.", "inventory"),
+        ("catalog.product.", "store"),
+        ("accounting.", "accounting"), ("expenses.", "accounting"),
+        ("payroll.", "accounting"),
+        # Capability codes route to their feature module for licensing.
+        # users.* is core tenancy (staff administration is not a paid
+        # module); pos.* and billing.* belong to the retail module.
+        ("pos.", "store"), ("billing.", "store"),
+    ) if permission_code.startswith(prefix)), None)
     if module:
         # Platform licensing bypass is identity-based (is_platform_super_admin
         # is resolved from the membership's global role_id in current_actor),
@@ -358,7 +295,7 @@ async def _evaluate(db: AsyncSession, actor: CurrentActor, permission_code: str,
             actor.tenant_id,
             module,
             membership,
-            actor.is_platform_super_admin or (membership.role == "patient" and module == "hospital"),
+            actor.is_platform_super_admin,
         )
     role_id = membership.role_id
     if not role_id:

@@ -11,7 +11,7 @@ from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
 from app.models.catalog import Product
 from app.models.inventory import StockBalance
-from app.models.organization import Branch, Employee, Tenant
+from app.models.organization import Branch, Tenant
 from app.models.sales import (
     CashPoint,
     CashSession,
@@ -202,14 +202,6 @@ async def list_sellable_products(branch_id: uuid.UUID, query: str | None = None,
         Product.active.is_(True),
         Product.pos_enabled.is_(True),
     ]
-    employee = await db.scalar(select(Employee).where(Employee.tenant_id == actor.tenant_id,
-                                                       Employee.user_id == actor.user_id,
-                                                       Employee.active.is_(True)))
-    department = (employee.department or "").lower() if employee else ""
-    area = next((item for item in ("pharmacy", "hospital", "laboratory", "lab", "store")
-                 if item in department), None)
-    if area:
-        filters.append(Product.service_area == ("laboratory" if area == "lab" else area))
     if product_ids:
         filters.append(Product.id.in_(product_ids))
     elif search is not None:
@@ -236,19 +228,11 @@ async def download_pos_offline_catalog(branch_id: uuid.UUID, actor: CurrentActor
     """
     await authorize(db, actor, "sales.create")
     assert_branch_access(actor, branch_id)
-    employee = await db.scalar(select(Employee).where(Employee.tenant_id == actor.tenant_id,
-                                                       Employee.user_id == actor.user_id,
-                                                       Employee.active.is_(True)))
-    department = (employee.department or "").lower() if employee else ""
-    area = next((item for item in ("pharmacy", "hospital", "laboratory", "lab", "store")
-                 if item in department), None)
     filters = [
         Product.tenant_id == actor.tenant_id,
         Product.active.is_(True),
         Product.pos_enabled.is_(True),
     ]
-    if area:
-        filters.append(Product.service_area == ("laboratory" if area == "lab" else area))
     rows = (await db.execute(select(Product, StockBalance).outerjoin(
         StockBalance, and_(StockBalance.product_id == Product.id,
                            StockBalance.tenant_id == actor.tenant_id,

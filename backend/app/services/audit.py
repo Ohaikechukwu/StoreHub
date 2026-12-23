@@ -21,8 +21,7 @@ AsyncSession = Any
 # from the cloud: a node may have valid unsent local activity.
 _EDGE_REFERENCE_ENTITY_TYPES = {
     "branch", "cash_point", "cash_point_set", "membership", "product", "product_catalogue",
-    "supplier", "tenant", "tenant_membership", "tenant_settings", "user", "ward", "bed",
-    "diagnostic_test",
+    "supplier", "tenant", "tenant_membership", "tenant_settings", "user",
 }
 
 

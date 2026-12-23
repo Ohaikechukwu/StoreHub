@@ -19,9 +19,6 @@ class Product(UUIDAuditMixin, Base):
     dosage_form: Mapped[str | None] = mapped_column(String(80), nullable=True)
     pack_description: Mapped[str | None] = mapped_column(String(120), nullable=True)
     category: Mapped[str] = mapped_column(String(80), default="general")
-    # Operational ownership prevents store, pharmacy, hospital, and laboratory
-    # teams from browsing each other's stock in shared tenants.
-    service_area: Mapped[str] = mapped_column(String(24), default="store", index=True)
     unit: Mapped[str] = mapped_column(String(20), default="unit")
     purchase_unit: Mapped[str | None] = mapped_column(String(20), nullable=True)
     purchase_unit_quantity: Mapped[Decimal | None] = mapped_column(Numeric(14, 3), nullable=True)
@@ -31,7 +28,6 @@ class Product(UUIDAuditMixin, Base):
     markup_value: Mapped[Decimal | None] = mapped_column(Numeric(10, 4), nullable=True)
     reorder_level: Mapped[int] = mapped_column(Integer, default=0)
     reorder_max: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    controlled: Mapped[bool] = mapped_column(Boolean, default=False)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     # Catalogue imports are procurement references. A product becomes eligible
     # for POS only after a supplier PO receipt records stock and its price.

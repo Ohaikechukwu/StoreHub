@@ -82,7 +82,7 @@ async def balances(branch_id: uuid.UUID, query: str | None = None, limit: int | 
 async def inventory_health(branch_id: uuid.UUID, expiry_within_days: int = 90,
                            actor: CurrentActor = Depends(current_actor),
                            db: AsyncSession = Depends(get_db)):
-    """Operational stock warnings for replenishment and pharmacy safety."""
+    """Operational stock warnings for replenishment and expiry safety."""
     await authorize(db, actor, "inventory.read", resource={"branch_id": str(branch_id)})
     assert_branch_access(actor, branch_id)
     expiry_within_days = max(1, min(expiry_within_days, 365))

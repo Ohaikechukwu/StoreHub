@@ -20,12 +20,9 @@ from app.core.security import current_actor, load_active_actor
 from app.db.session import get_db
 from app.models.accounting import Payable, Receivable
 from app.models.base import Base
-from app.models.clinical import Patient
-from app.models.hospital import MedicationAdministration, Referral
 from app.models.licensing import TenantModuleLicense
 from app.models.organization import Branch, Employee, Tenant, TenantSettings
 from app.models.purchasing import PurchaseOrder, Supplier
-from app.models.security import ClinicalAccessEvent
 from app.models.sync import SyncCommand, SyncDevice
 from app.models.user import TenantMembership, User
 from app.services import sync
@@ -51,9 +48,9 @@ async def workspace():
             membership = TenantMembership(tenant_id=tenant.id, user_id=user.id, role="owner", role_id=roles["owner"].id)
             device = SyncDevice(tenant_id=tenant.id, user_id=user.id, device_id="device", name="Test")
             db.add_all([a, b, membership, device, TenantSettings(
-                tenant_id=tenant.id, enabled_modules=["store", "inventory", "hospital"],
+                tenant_id=tenant.id, enabled_modules=["store", "inventory"],
             )])
-            for module in ("store", "inventory", "hospital"):
+            for module in ("store", "inventory"):
                 db.add(TenantModuleLicense(tenant_id=tenant.id, module=module, active=True,
                                           expires_at=datetime(2099, 1, 1)))
             await db.commit()
@@ -154,50 +151,3 @@ async def test_finance_dashboard_includes_remaining_partial_balances_and_exclude
     result = await staff_dashboard(w.db, w.tenant.id, w.user.id, "accountant", set())
     amounts = {item["label"]: Decimal(item["value"]) for item in result["metrics"]}
     assert amounts["Open payables"] == amounts["Open receivables"] == 160
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["medication", "referral"])
-async def test_sensitive_worklists_require_purpose_and_commit_per_patient_access_events(workspace, kind):
-    from app.api.hospital import router
-
-    w = workspace
-    patient = Patient(tenant_id=w.tenant.id, patient_number="P1", full_name="Patient")
-    outsider = Patient(tenant_id=w.other.id, patient_number="P2", full_name="Other patient")
-    w.db.add_all([patient, outsider])
-    await w.db.flush()
-    for target in (patient, patient, outsider):
-        if kind == "medication":
-            row = MedicationAdministration(tenant_id=target.tenant_id, patient_id=target.id,
-                medication_name="Test", dose="One", scheduled_at=datetime(2026, 9, 10))
-        else:
-            row = Referral(tenant_id=target.tenant_id, patient_id=target.id, referred_by=w.user.id,
-                           referred_to="Test clinic", reason="Review")
-        w.db.add(row)
-    await w.db.commit()
-    app = FastAPI()
-    app.include_router(router)
-    actor = await load_active_actor(w.db, w.user.id, w.tenant.id)
-    membership_id, cashier_role_id = w.membership.id, w.roles["cashier"].id
-    app.dependency_overrides[current_actor] = lambda: actor
-    app.dependency_overrides[get_db] = lambda: w.db
-    path = "/hospital/medications/administrations" if kind == "medication" else "/hospital/clinical/referrals"
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        assert (await client.get(path)).status_code == 422
-        assert (await client.get(path, params={"purpose": "   "})).status_code == 422
-        result = await client.get(path, params={"purpose": "care coordination"})
-        assert result.status_code == 200, result.text
-        assert len(result.json()) == 2
-        events = (await w.db.scalars(select(ClinicalAccessEvent))).all()
-        assert len(events) == 1
-        assert events[0].patient_id == patient.id
-        assert events[0].actor_id == w.user.id
-        assert events[0].purpose == "care coordination"
-        assert "notes" in json.loads(events[0].fields_accessed)
-        # An access event must survive a subsequent request rollback.
-        await w.db.rollback()
-        assert len((await w.db.scalars(select(ClinicalAccessEvent))).all()) == 1
-        membership = await w.db.get(TenantMembership, membership_id)
-        membership.role, membership.role_id = "cashier", cashier_role_id
-        await w.db.commit()
-        assert (await client.get(path, params={"purpose": "care coordination"})).status_code == 403

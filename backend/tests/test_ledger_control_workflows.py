@@ -1,8 +1,8 @@
 """Final accounting remediation regressions: M4, M5, M6, M10, L1, L4.
 
-Wallet liability split, payroll reversal and remittance ordering, clinical and
-pharmacy invoice voids, bank-statement continuity with reversal awareness,
-tenant-timezone default dates, and manual journal reference uniqueness.
+Payroll reversal and remittance ordering, bank-statement continuity with
+reversal awareness, tenant-timezone default dates, and manual journal
+reference uniqueness.
 """
 
 import uuid
@@ -26,7 +26,6 @@ from app.models.accounting import (
     JournalLine,
 )
 from app.models.base import Base
-from app.models.clinical import Patient
 from app.models.organization import Tenant, TenantSettings
 from app.models.payroll import PayrollRemittance
 from app.services.accounting import (
@@ -38,9 +37,7 @@ from app.services.bank_reconciliation import (
     confirm_match,
     validate_statement_continuity,
 )
-from app.services.clinical import create_pharmacy_invoice, void_pharmacy_invoice
 from app.services.common import tenant_today
-from app.services.hospital import create_clinical_invoice, void_clinical_invoice
 from app.services.payroll import (
     approve_payroll_run,
     create_payroll_run,
@@ -68,44 +65,9 @@ async def workspace():
                             starts_on=date(2026, 1, 1), ends_on=date(2026, 12, 31)))
         for code, kind in [("1000", "asset"), ("4000", "income")]:
             db.add(Account(tenant_id=tenant.id, code=code, name=code, account_type=kind))
-        patient = Patient(tenant_id=tenant.id, patient_number=f"P-{uuid.uuid4().hex[:6]}",
-                          full_name="Workflow Patient")
-        db.add(patient)
-        await db.flush()
-        yield db, tenant, patient
+        yield db, tenant
         db.rollback()
     await engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_wallet_liability_posts_to_the_split_2310_account(workspace):
-    db, tenant, patient = workspace
-    from app.services.hospital import credit_patient_wallet, refund_patient_wallet
-
-    await credit_patient_wallet(db, tenant.id, patient_id=patient.id, amount=Decimal("500.00"),
-                                description="Top up", user_id=uuid.uuid4(), device_id="test-device")
-    wallet = await refund_patient_wallet(db, tenant.id, patient_id=patient.id,
-                                         amount=Decimal("100.00"), reason="Cash back",
-                                         user_id=uuid.uuid4(), device_id="test-device")
-    await db.commit()
-    assert wallet.balance == Decimal("400.00")
-    salary_account = await db.scalar(select(Account).where(
-        Account.tenant_id == tenant.id, Account.code == "2300"))
-    wallet_account = await db.scalar(select(Account).where(
-        Account.tenant_id == tenant.id, Account.code == "2310"))
-    assert wallet_account is not None and wallet_account.allow_manual_posting is False
-    entries = (await db.scalars(select(JournalLine).join(
-        JournalEntry, JournalEntry.id == JournalLine.journal_entry_id).where(
-        JournalEntry.reference_type.in_(["patient_wallet_credit", "patient_wallet_refund"]),
-        JournalEntry.tenant_id == tenant.id))).all()
-    assert entries
-    cash_account = await db.scalar(select(Account).where(
-        Account.tenant_id == tenant.id, Account.code == "1000"))
-    liability_sides = [line for line in entries if line.account_id != cash_account.id]
-    assert liability_sides
-    if salary_account:
-        assert all(line.account_id != salary_account.id for line in entries)
-    assert all(line.account_id == wallet_account.id for line in liability_sides)
 
 
 def _payroll_payloads():
@@ -120,7 +82,7 @@ def _payroll_payloads():
 
 @pytest.mark.asyncio
 async def test_payroll_reversal_and_remittance_ordering(workspace):
-    db, tenant, _patient = workspace
+    db, tenant = workspace
     maker, approver, poster = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     await create_policy(db, tenant.id, _payroll_payloads())
     employee_id = uuid.uuid4()
@@ -181,49 +143,8 @@ async def test_payroll_reversal_and_remittance_ordering(workspace):
 
 
 @pytest.mark.asyncio
-async def test_unpaid_clinical_and_pharmacy_invoices_can_be_voided(workspace):
-    db, tenant, patient = workspace
-    invoice = await create_clinical_invoice(db, tenant.id, {
-        "patient_id": str(patient.id), "description": "Ward procedure",
-        "amount": "250.00",
-    }, "test-device")
-    invoice = await void_clinical_invoice(db, tenant.id, invoice.id,
-                                          "Billed in error", "test-device")
-    await db.commit()
-    assert invoice.status == "voided"
-    original = await db.scalar(select(JournalEntry).where(
-        JournalEntry.tenant_id == tenant.id, JournalEntry.reference_type == "clinical_invoice",
-        JournalEntry.reference_id == invoice.id))
-    reversal = await db.get(JournalEntry, original.reversed_by_id)
-    assert reversal.reference_type == "clinical_invoice_void"
-    lines = (await db.scalars(select(JournalLine).where(
-        JournalLine.journal_entry_id == reversal.id))).all()
-    assert sum((line.debit for line in lines), Decimal(0)) == Decimal("250.00")
-    from app.models.accounting import Receivable
-    ledger = await db.scalar(select(Receivable).where(
-        Receivable.tenant_id == tenant.id, Receivable.source_id == invoice.id,
-        Receivable.source_type == "clinical_invoice"))
-    assert ledger.status == "voided"
-    with pytest.raises(ValueError, match="not found|already been voided"):
-        await void_clinical_invoice(db, tenant.id, invoice.id, "Again", "test-device")
-
-    pharmacy_invoice = await create_pharmacy_invoice(db, tenant.id, {
-        "patient_id": str(patient.id), "description": "Dispensed items",
-        "amount": "80.00",
-    }, "test-device")
-    pharmacy_invoice = await void_pharmacy_invoice(db, tenant.id, pharmacy_invoice.id,
-                                                   "Wrong items billed", "test-device")
-    await db.commit()
-    assert pharmacy_invoice.status == "voided"
-    pharmacy_original = await db.scalar(select(JournalEntry).where(
-        JournalEntry.tenant_id == tenant.id, JournalEntry.reference_type == "pharmacy_invoice",
-        JournalEntry.reference_id == pharmacy_invoice.id))
-    assert pharmacy_original.reversed_by_id
-
-
-@pytest.mark.asyncio
 async def test_bank_statement_continuity_and_reversed_journal_exclusion(workspace):
-    db, tenant, _patient = workspace
+    db, tenant = workspace
     maker, approver = uuid.uuid4(), uuid.uuid4()
     journal = await post_journal(db, tenant.id, {
         "description": "Card settlement received",
@@ -275,14 +196,14 @@ async def test_bank_statement_continuity_and_reversed_journal_exclusion(workspac
 
 @pytest.mark.asyncio
 async def test_default_dates_use_the_tenant_timezone(workspace):
-    db, tenant, _patient = workspace
+    db, tenant = workspace
     expected = datetime.now(ZoneInfo("Africa/Lagos")).date()
     assert await tenant_today(db, tenant.id) == expected
 
 
 @pytest.mark.asyncio
 async def test_manual_journals_cannot_reuse_a_reference(workspace):
-    db, tenant, _patient = workspace
+    db, tenant = workspace
     payload = {
         "description": "Adjustment",
         "entry_date": date(2026, 2, 2),

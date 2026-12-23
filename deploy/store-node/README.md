@@ -31,9 +31,7 @@ same-origin local web proxy. Do not publish Postgres or the node secret.
 The agent reports local database/disk health and establishes an authenticated,
 ordered exchange with the cloud. POS checkout, cash-session open/close, sale
 refund, purchase-order create/approve/receive, supplier-invoice draft/edit/
-post, core clinical intake/prescription/dispense/insurance claims/pharmacy
-billing, hospital clinical billing/admissions/discharge/nursing notes/ward and
-bed setup/laboratory catalogue and results/radiology results, inventory receipt, transfer, and stock count
+post, inventory receipt, transfer, and stock count
 append a replayable
 command to the local PostgreSQL outbox in the same transaction as the business
 write. The agent sends one command at a time and the cloud validates its branch,
@@ -45,7 +43,7 @@ policy. Cloud changes to catalogue, suppliers, branches, cash points, tenant
 settings, HMO policy, or memberships subsequently trigger an ordered safe
 reference refresh. A local tenant administrator can also update the offline
 HMO policy; the change enters the local outbox and is validated again by the
-cloud. Ward/bed setup and laboratory catalogue changes likewise use stable IDs
+cloud. Product and branch reference changes likewise use stable IDs
 and ordered local commands. It does not overwrite local sales, cash sessions, stock, or batches
 while those transactions may still be pending.
 
@@ -89,7 +87,7 @@ elsewhere.
 
 Transport security: the agent refuses to start — and refuses every request —
 when `EDGE_CLOUD_URL` is not `https`, and rejects any non-HTTPS backup upload
-URL. The node's enrollment secret and full customer/clinical dataset cross
+URL. The node's enrollment secret and full customer dataset cross
 this connection; plaintext is never acceptable.
 
 Do not yet treat this as a complete production local replacement for every

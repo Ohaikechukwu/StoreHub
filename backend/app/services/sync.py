@@ -15,31 +15,6 @@ from app.core.request_context import audit_actor_context
 from app.core.security import load_active_actor
 from app.models.sync import SyncCommand, SyncConflict, SyncDevice, SyncOutbox
 from app.services.sync_authorization import authorize_sync_command
-from app.services.clinical import (
-    create_encounter,
-    create_insurance_claim,
-    create_patient,
-    create_pharmacy_invoice,
-    create_prescription,
-    dispense_prescription,
-    pay_pharmacy_invoice,
-    update_insurance_claim,
-)
-from app.services.hospital import (
-    add_nursing_note,
-    admit_patient,
-    create_clinical_invoice,
-    create_bed,
-    create_diagnostic_test,
-    create_lab_order,
-    create_radiology_order,
-    create_ward,
-    discharge_patient,
-    pay_clinical_invoice,
-    report_radiology,
-    result_lab_order,
-    update_hmo_tenant_settings,
-)
 from app.services.inventory import adjust_stock, post_stock_count, receive_stock, transfer_stock
 from app.services.pos import create_sale, refund_sale
 from app.services.purchasing import (
@@ -256,95 +231,6 @@ async def execute_command(db: AsyncSession, tenant_id: uuid.UUID, command_type: 
     if command_type == "purchasing.invoice_draft.post_for_receipt":
         return await post_supplier_invoice_for_later_receipt(
             db, tenant_id, uuid.UUID(str(payload["order_id"])), device_id)
-    if command_type == "clinical.patient.create":
-        patient = await create_patient(db, tenant_id, payload, device_id)
-        return {"patient_id": str(patient.id), "patient_number": patient.patient_number}
-    if command_type == "clinical.encounter.create":
-        encounter = await create_encounter(
-            db, tenant_id, uuid.UUID(str(payload["provider_id"])), payload, device_id)
-        return {"encounter_id": str(encounter.id), "patient_id": str(encounter.patient_id)}
-    if command_type == "clinical.prescription.create":
-        prescription = await create_prescription(
-            db, tenant_id, uuid.UUID(str(payload["prescriber_id"])), payload, device_id)
-        return {"prescription_id": str(prescription.id), "patient_id": str(prescription.patient_id)}
-    if command_type == "clinical.dispense.create":
-        dispense = await dispense_prescription(
-            db, tenant_id, uuid.UUID(str(payload["dispenser_id"])), payload, device_id)
-        return {"dispense_id": str(dispense.id), "prescription_id": str(dispense.prescription_id)}
-    if command_type == "clinical.insurance_claim.create":
-        claim = await create_insurance_claim(db, tenant_id, payload, device_id)
-        return {"claim_id": str(claim.id), "status": claim.status}
-    if command_type == "clinical.insurance_claim.update":
-        claim = await update_insurance_claim(
-            db, tenant_id, uuid.UUID(str(payload["claim_id"])), payload["status"],
-            payload.get("notes"), device_id,
-            approved_amount=Decimal(str(payload["approved_amount"])) if payload.get("approved_amount") else None,
-            settled_amount=Decimal(str(payload["settled_amount"])) if payload.get("settled_amount") else None,
-            remittance_reference=payload.get("remittance_reference"))
-        return {"claim_id": str(claim.id), "status": claim.status}
-    if command_type == "clinical.pharmacy_invoice.create":
-        invoice = await create_pharmacy_invoice(db, tenant_id, payload, device_id)
-        return {"invoice_id": str(invoice.id), "status": invoice.status}
-    if command_type == "clinical.pharmacy_invoice.pay":
-        invoice = await pay_pharmacy_invoice(
-            db, tenant_id, uuid.UUID(str(payload["invoice_id"])), Decimal(str(payload["amount"])),
-            device_id, payment_journal_id=payload.get("payment_journal_id"))
-        return {"invoice_id": str(invoice.id), "status": invoice.status,
-                "paid_amount": str(invoice.paid_amount)}
-    if command_type == "hospital.admission.create":
-        admission = await admit_patient(
-            db, tenant_id, uuid.UUID(str(payload["admitted_by"])), payload, device_id)
-        return {"admission_id": str(admission.id), "status": admission.status}
-    if command_type == "hospital.ward.create":
-        ward = await create_ward(db, tenant_id, payload, device_id)
-        return {"ward_id": str(ward.id), "branch_id": str(ward.branch_id), "name": ward.name}
-    if command_type == "hospital.bed.create":
-        bed = await create_bed(db, tenant_id, payload, device_id)
-        return {"bed_id": str(bed.id), "ward_id": str(bed.ward_id), "bed_number": bed.bed_number}
-    if command_type == "hospital.lab_catalog.create":
-        test = await create_diagnostic_test(db, tenant_id, payload, device_id)
-        return {"test_id": str(test.id), "code": test.code, "name": test.name}
-    if command_type == "hospital.admission.discharge":
-        admission = await discharge_patient(
-            db, tenant_id, uuid.UUID(str(payload["admission_id"])), payload.get("notes"), device_id)
-        return {"admission_id": str(admission.id), "status": admission.status}
-    if command_type == "hospital.nursing_note.create":
-        note = await add_nursing_note(
-            db, tenant_id, uuid.UUID(str(payload["nurse_id"])), payload, device_id)
-        return {"nursing_note_id": str(note.id),
-                "admission_id": str(note.admission_id) if note.admission_id else None}
-    if command_type == "hospital.lab_order.create":
-        order = await create_lab_order(
-            db, tenant_id, uuid.UUID(str(payload["ordered_by"])), payload, device_id)
-        return {"lab_order_id": str(order.id), "status": order.status,
-                "invoice_id": str(order.invoice_id) if order.invoice_id else None}
-    if command_type == "hospital.lab_order.result":
-        order = await result_lab_order(
-            db, tenant_id, uuid.UUID(str(payload["result_by"])),
-            uuid.UUID(str(payload["lab_order_id"])), payload["result"], device_id)
-        return {"lab_order_id": str(order.id), "status": order.status}
-    if command_type == "hospital.radiology_order.create":
-        order = await create_radiology_order(
-            db, tenant_id, uuid.UUID(str(payload["ordered_by"])), payload, device_id)
-        return {"radiology_order_id": str(order.id), "status": order.status,
-                "invoice_id": str(order.invoice_id) if order.invoice_id else None}
-    if command_type == "hospital.radiology_order.report":
-        order = await report_radiology(
-            db, tenant_id, uuid.UUID(str(payload["performed_by"])),
-            uuid.UUID(str(payload["radiology_order_id"])), payload["report"], device_id)
-        return {"radiology_order_id": str(order.id), "status": order.status}
-    if command_type == "hospital.clinical_invoice.create":
-        invoice = await create_clinical_invoice(db, tenant_id, payload, device_id)
-        return {"invoice_id": str(invoice.id), "status": invoice.status}
-    if command_type == "hospital.clinical_invoice.pay":
-        invoice = await pay_clinical_invoice(
-            db, tenant_id, uuid.UUID(str(payload["invoice_id"])), Decimal(str(payload["amount"])),
-            device_id, payment_journal_id=payload.get("payment_journal_id"))
-        return {"invoice_id": str(invoice.id), "status": invoice.status,
-                "paid_amount": str(invoice.paid_amount)}
-    if command_type == "hospital.hmo_settings.update":
-        settings = await update_hmo_tenant_settings(db, tenant_id, payload, device_id)
-        return settings.model_dump(mode="json")
     if command_type == "sale.create":
         return await create_sale(db, tenant_id, payload, device_id)
     if command_type == "sale.refund":

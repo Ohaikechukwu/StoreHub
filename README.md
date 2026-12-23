@@ -1,6 +1,6 @@
 # Superstore Health Suite
 
-An offline-first management platform for supermarkets, pharmacies, clinics, and hospitals.
+An offline-first management platform for supermarkets and multi-branch retail businesses.
 
 ## Product boundaries
 
@@ -11,7 +11,7 @@ An offline-first management platform for supermarkets, pharmacies, clinics, and 
 - Immutable audit events for every business mutation.
 - Offline-first clients: local command queue, idempotency keys, pull cursor, and conflict review.
 
-The current vertical slice includes tenant/branch/product bootstrap endpoints, stock receiving/adjustment, sale posting with payments and balanced cash/revenue journal lines, employee and accounting primitives, audit events, and offline command execution. Clinical workflows (patients, encounters, prescriptions, lab, wards, and billing) remain separate bounded contexts.
+The current vertical slice includes tenant/branch/product bootstrap endpoints, stock receiving/adjustment, sale posting with payments and balanced cash/revenue journal lines, employee and accounting primitives, audit events, and offline command execution. Hospital, laboratory, and pharmacy modules were removed on 2026-12-23; the platform is now a pure retail system (POS, staff, CRM, accounting, inventory, stock).
 
 ## Run the backend
 
@@ -118,20 +118,15 @@ Staff administration adds `GET /api/v1/auth/memberships`, `POST /api/v1/auth/mem
 
 Authentication hardening includes encrypted TOTP MFA (`/api/v1/auth/mfa/setup`, `/mfa/enable`, `/mfa/disable`), expiring reset/verification tokens, refresh-session rotation, login attempt lockout, and authentication-event monitoring at `GET /api/v1/auth/events`. Configure `LOGIN_MAX_ATTEMPTS` and `LOGIN_LOCKOUT_MINUTES` for deployment-specific lockout policy. Production deployments must set separate Fernet keys for `MFA_ENCRYPTION_KEY` and `TENANT_SECRET_ENCRYPTION_KEY`.
 
-Clinical record reads require a purpose and create a separate privacy access event. Set `AUDIT_RETENTION_DAYS` according to the applicable retention policy and schedule `python -m app.workers.maintenance --once`. PostgreSQL backups can be created with `scripts/backup_postgres.sh` and restored with `CONFIRM_RESTORE=YES BACKUP_FILE=... scripts/restore_postgres.sh`; protect `PGPASSWORD` and the backup directory through the deployment secret manager. Liveness is exposed at `/health/live` and database readiness at `/health/ready`.
+Set `AUDIT_RETENTION_DAYS` according to the applicable retention policy and schedule `python -m app.workers.maintenance --once`. PostgreSQL backups can be created with `scripts/backup_postgres.sh` and restored with `CONFIRM_RESTORE=YES BACKUP_FILE=... scripts/restore_postgres.sh`; protect `PGPASSWORD` and the backup directory through the deployment secret manager. Liveness is exposed at `/health/live` and database readiness at `/health/ready`.
 
-Operational reports are available under `/api/v1/reports`: accounting, sales, inventory/expiry, pharmacy, and hospital. `/metrics` exposes Prometheus-compatible request counters; set `METRICS_TOKEN` to protect it and `REDIS_URL` for shared rate limits across API instances. See [docs/SECURITY_AND_PRIVACY.md](docs/SECURITY_AND_PRIVACY.md) before production deployment.
-
-For a hospital/pharmacy/laboratory launch, run the read-only
-`scripts/production_readiness.sh` preflight from the production API environment
-and complete the evidence and sign-offs in
-[docs/CLINICAL_GO_LIVE_RUNBOOK.md](docs/CLINICAL_GO_LIVE_RUNBOOK.md).
+Operational reports are available under `/api/v1/reports`: accounting, sales, inventory/expiry, purchasing, cash reconciliation, and stock ledger. `/metrics` exposes Prometheus-compatible request counters; set `METRICS_TOKEN` to protect it and `REDIS_URL` for shared rate limits across API instances. See [docs/SECURITY_AND_PRIVACY.md](docs/SECURITY_AND_PRIVACY.md) before production deployment.
 
 RBAC/ABAC is managed through tenant-scoped roles and permission assignments. Role permission rules support `allow`/`deny` effects and conditions over `actor`, `resource`, and `request` fields. Deny rules take precedence. Custom roles are created with `POST /api/v1/auth/roles` and configured with `PUT /api/v1/auth/roles/{role_id}/permissions`.
 
 Frontend clients should call `GET /api/v1/auth/me/authorization` after authentication to obtain permission codes, deny rules, ABAC policies, branch scope, and attributes for menu visibility. This endpoint is a UI hint; every protected API operation independently evaluates authorization. See [docs/AUTHORIZATION.md](docs/AUTHORIZATION.md).
 
-The global permission catalog covers common operations plus store, pharmacy, and hospital workflows. Seeded global roles include `store_manager`, `store_cashier`, `inventory_clerk`, `pharmacy_manager`, `pharmacist`, `pharmacy_technician`, `hospital_administrator`, `doctor`, `nurse`, `laboratory_technician`, `radiology_technician`, and `hospital_billing_officer`. Platform roles include `platform_super_admin` and `platform_support`.
+The global permission catalog covers common operations plus store and inventory workflows. Seeded global roles include `store_manager`, `store_cashier`, and `inventory_clerk`. Platform roles include `platform_super_admin` and `platform_support`.
 
 Tenant owners/admins can assign the seeded business roles or create tenant-specific roles. Platform administrators can create new global permissions and global roles through `POST /api/v1/auth/permissions` and `POST /api/v1/auth/roles` with `is_global: true`.
 
@@ -139,7 +134,7 @@ Tenant branding is configured through `PUT /api/v1/catalog/tenants/{tenant_id}/s
 
 ## Annual licenses and payments
 
-System licenses cap the number of companies an owner can create for 365 days. Every product module (Store, Inventory, Stock, Accounting, Hospital, Pharmacy, and Laboratory) is separately issued to a company for 365 days and must also be enabled in that company's Settings page. The platform super administrator creates the annual pricing catalog in Platform administration: every plan has a yearly price, company capacity, and any chosen combination of modules. Plans can be activated or deactivated without changing historic payments.
+System licenses cap the number of companies an owner can create for 365 days. Every product module (Store, Inventory, Stock, and Accounting) is separately issued to a company for 365 days and must also be enabled in that company's Settings page. The platform super administrator creates the annual pricing catalog in Platform administration: every plan has a yearly price, company capacity, and any chosen combination of modules. Plans can be activated or deactivated without changing historic payments.
 
 Provide the corresponding Paystack and/or Stripe keys through the deployment secret manager:
 
@@ -159,7 +154,7 @@ Inventory operations are available through `/api/v1/inventory`: `GET /balances/{
 
 Purchasing operations are available through `/api/v1/purchasing`: supplier management, purchase-order creation, approval, order detail, and partial receiving. Offline clients can enqueue `purchasing.create`, `purchasing.approve`, and `purchasing.receive`; receiving updates inventory and posts accounts payable in the same transaction.
 
-POS operations are available through `/api/v1/pos`: open/close cash sessions, create sales, and refund sale lines. Sales require `sales.create`; discounts and explicit price overrides require their separate permissions; refunds restore inventory and post a reversing revenue/cash journal. Pharmacy invoices are available under `/api/v1/clinical/pharmacy/invoices`, and hospital invoices under `/api/v1/hospital/billing/invoices`, including payment posting.
+POS operations are available through `/api/v1/pos`: open/close cash sessions, create sales, and refund sale lines. Sales require `sales.create`; discounts and explicit price overrides require their separate permissions; refunds restore inventory and post a reversing revenue/cash journal.
 
 ## Offline synchronization contract
 
@@ -183,11 +178,9 @@ intentionally separate from the legacy browser sync tables.
 The initial runtime is in [`deploy/store-node`](deploy/store-node/README.md).
 It auto-starts local Postgres, the local API, and an edge agent. POS checkout,
 cash-session open/close, sale refund, purchase-order create/approve/receive,
-supplier-invoice draft/edit/post, core clinical intake/prescription/dispense/
-insurance claims/pharmacy billing, hospital clinical billing/admissions/discharge/
-nursing notes/laboratory/radiology results, inventory receipt, transfer, and
-stock count append an ordered command to the local
-PostgreSQL outbox in the same transaction as the business write. The cloud
+supplier-invoice draft/edit/post, inventory receipt, transfer, and stock count
+append an ordered command to the local PostgreSQL outbox in the same transaction
+as the business write. The cloud
 validates the assigned branch, actor permission, and idempotency before applying
 each command. Wards and beds are synced as cloud-owned reference data; local bed
 occupancy is retained while an admission is pending.
@@ -220,4 +213,4 @@ cloud business write.
 
 ## Important production requirements
 
-Use PostgreSQL, Redis-backed job workers, encrypted device storage, TLS, backups, device registration, approval workflows, and local regulatory review before handling real patient or financial data.
+Use PostgreSQL, Redis-backed job workers, encrypted device storage, TLS, backups, device registration, approval workflows, and local financial-data review before going live.

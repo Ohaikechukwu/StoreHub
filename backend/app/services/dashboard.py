@@ -12,8 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import JournalEntry, Payable, Receivable
 from app.models.audit import AuditEvent
-from app.models.clinical import Dispense, Encounter, Prescription
-from app.models.hospital import Admission, Appointment, LabOrder, NursingNote, RadiologyOrder
 from app.models.inventory import StockCount, StockTransfer
 from app.models.organization import Branch, Tenant, TenantSettings
 from app.models.purchasing import PurchaseOrder
@@ -23,9 +21,7 @@ from app.services.reports import (
     _bounds,
     accounting_report,
     cash_reconciliation_report,
-    hospital_report,
     inventory_report,
-    pharmacy_report,
     purchasing_report,
     sales_report,
 )
@@ -189,13 +185,6 @@ async def management_dashboard(db: AsyncSession, tenant_id: uuid.UUID, start: da
     accounting = await accounting_report(db, tenant_id, period_start, period_end, reporting_timezone)
     cash = await cash_reconciliation_report(db, tenant_id, period_start, period_end, branch_id, reporting_timezone)
 
-    pharmacy = None
-    if "pharmacy" in (tenant.licensed_modules or []):
-        pharmacy = await pharmacy_report(db, tenant_id, period_start, period_end, reporting_timezone)
-    hospital = None
-    if "hospital" in (tenant.licensed_modules or []):
-        hospital = await hospital_report(db, tenant_id, period_start, period_end, reporting_timezone)
-
     net_sales = Decimal(sales["net_sales"])
     previous_net_sales = Decimal(previous_sales["net_sales"])
     average_basket = net_sales / Decimal(sales["sale_count"]) if sales["sale_count"] else Decimal("0")
@@ -223,7 +212,7 @@ async def management_dashboard(db: AsyncSession, tenant_id: uuid.UUID, start: da
             "inventory_value_at_cost": inventory["inventory_value_at_cost"],
         },
         "sales": sales, "accounting": accounting, "inventory": inventory, "purchasing": purchasing,
-        "cash": cash, "pharmacy": pharmacy, "hospital": hospital,
+        "cash": cash,
         "trend": await _sales_trend(db, tenant_id, period_start, period_end, branch_id, reporting_timezone),
         "branch_performance": [] if branch_id else await _branch_performance(
             db, tenant_id, period_start, period_end, reporting_timezone),
@@ -307,74 +296,7 @@ async def staff_dashboard(db: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.
                           "detail": "Review stock counts, transfers, or reorders."})
         primary_action = {"label": "Open inventory", "href": "/inventory"}
         awareness = {"title": "Stock and expiry exposure", "href": "/inventory", "items": inventory["low_stock"][:6]}
-    elif role in {"pharmacy_manager", "pharmacist", "pharmacy_technician"}:
-        kind = "pharmacy"
-        inventory = await inventory_report(db, tenant_id, branch_ids=branch_ids or None,
-                                           reporting_timezone=reporting_timezone)
-        pharmacy = await pharmacy_report(db, tenant_id, today, today, reporting_timezone)
-        metrics = [
-            {"label": "Waiting prescriptions", "value": str(pharmacy["awaiting_dispense"]), "note": "Active prescriptions"},
-            {"label": "Dispensed today", "value": str(pharmacy["dispenses"]), "note": "Completed dispensing"},
-            {"label": "Expiry risk", "value": str(inventory["expiry_buckets"]["within_30_days"]), "note": "Within 30 days"},
-        ]
-        tasks = [{"severity": "warning", "title": "Prescriptions awaiting dispensing",
-                  "count": str(pharmacy["awaiting_dispense"]), "detail": "Process oldest safe prescriptions first."}]
-        primary_action = {"label": "Open pharmacy", "href": "/pharmacy"}
-        awareness = {"title": "Dispensing safety stock watch", "href": "/pharmacy", "items": inventory["low_stock"][:6]}
-    elif role == "doctor":
-        kind = "clinical"
-        open_encounters = await db.scalar(select(func.count(Encounter.id)).where(
-            Encounter.tenant_id == tenant_id, Encounter.provider_id == user_id, Encounter.status == "open"))
-        pending_results = await db.scalar(select(func.count(LabOrder.id)).where(
-            LabOrder.tenant_id == tenant_id, LabOrder.ordered_by == user_id,
-            LabOrder.status.in_(["ordered", "sample_collected", "in_progress", "result_entered"])))
-        lower, upper = _bounds(today, today, reporting_timezone)
-        appointments = await db.scalar(select(func.count(Appointment.id)).where(
-            Appointment.tenant_id == tenant_id, Appointment.clinician_id == user_id,
-            Appointment.scheduled_for >= lower, Appointment.scheduled_for <= upper,
-            Appointment.status.in_(["assigned", "booked", "confirmed", "checked_in"])))
-        metrics = [{"label": "Open encounters", "value": str(open_encounters or 0), "note": "Require completion"},
-                   {"label": "Lab results pending", "value": str(pending_results or 0), "note": "Orders awaiting result"},
-                   {"label": "Appointments today", "value": str(appointments or 0), "note": "Assigned clinical visits"}]
-        tasks = [{"severity": "warning", "title": "Open encounters", "count": str(open_encounters or 0), "detail": "Complete clinical notes and orders."}]
-        primary_action = {"label": "Open hospital", "href": "/hospital"}
-    elif role == "nurse":
-        kind = "nursing"
-        active_admissions = await db.scalar(select(func.count(Admission.id)).where(
-            Admission.tenant_id == tenant_id, Admission.status == "admitted"))
-        notes_today = await db.scalar(select(func.count(NursingNote.id)).where(
-            NursingNote.tenant_id == tenant_id, NursingNote.nurse_id == user_id,
-            NursingNote.created_at >= _bounds(today, today, reporting_timezone)[0]))
-        appointment_scope = [Appointment.tenant_id == tenant_id,
-                             Appointment.status.in_(["pending_payment", "booked", "confirmed", "assigned", "checked_in"])]
-        if branch_ids:
-            appointment_scope.append(Appointment.branch_id.in_(branch_ids))
-        upcoming_appointments = await db.scalar(select(func.count(Appointment.id)).where(*appointment_scope))
-        metrics = [{"label": "Patients in care", "value": str(active_admissions or 0), "note": "Active admissions"},
-                   {"label": "My notes today", "value": str(notes_today or 0), "note": "Documented care"},
-                   {"label": "Upcoming bookings", "value": str(upcoming_appointments or 0), "note": "Patient appointments in your branch scope"}]
-        tasks = [{"severity": "info", "title": "Patient bookings", "count": str(upcoming_appointments or 0),
-                  "detail": "Review arrivals and prepare nursing intake."},
-                 {"severity": "info", "title": "Nursing documentation", "count": str(notes_today or 0),
-                  "detail": "Keep observations and administered care up to date."}]
-        primary_action = {"label": "Open hospital", "href": "/hospital"}
-    elif role in {"laboratory_technician", "radiology_technician"}:
-        kind = "diagnostics"
-        model = LabOrder if role == "laboratory_technician" else RadiologyOrder
-        pending_statuses = (["ordered", "sample_collected", "in_progress", "result_entered"]
-                            if role == "laboratory_technician" else ["ordered", "in_progress"])
-        pending = await db.scalar(select(func.count(model.id)).where(
-            model.tenant_id == tenant_id, model.status.in_(pending_statuses)))
-        priority = await db.scalar(select(func.count(model.id)).where(
-            model.tenant_id == tenant_id, model.status.in_(pending_statuses), model.priority == "urgent"))
-        metrics = [{"label": "Pending studies", "value": str(pending or 0), "note": "Active diagnostic queue"},
-                   {"label": "Urgent queue", "value": str(priority or 0), "note": "Prioritise first"},
-                   {"label": "Completed today", "value": "—", "note": "Available in diagnostics list"}]
-        tasks = [{"severity": "critical" if priority else "warning", "title": "Diagnostic queue",
-                  "count": str(pending or 0), "detail": "Urgent orders must be handled first."}]
-        primary_action = {"label": "Open laboratory" if role == "laboratory_technician" else "Open hospital",
-                          "href": "/laboratory" if role == "laboratory_technician" else "/hospital"}
-    elif role in {"accountant", "hospital_billing_officer"}:
+    elif role == "accountant":
         kind = "finance"
         payables = await db.scalar(select(func.coalesce(func.sum(Payable.amount - Payable.paid_amount), 0)).where(
             Payable.tenant_id == tenant_id, Payable.status.in_(("open", "partially_paid"))))

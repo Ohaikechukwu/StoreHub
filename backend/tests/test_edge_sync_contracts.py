@@ -59,7 +59,6 @@ def test_store_node_mode_rejects_sqlite_and_requires_assigned_branches():
 def test_purchase_creation_has_an_edge_branch_scope():
     branch_id = "4d5a2b91-e77f-422a-a541-303005ad192d"
     assert command_branch_ids("purchasing.create", {"branch_id": branch_id}) == [branch_id]
-    assert command_branch_ids("hospital.ward.create", {"branch_id": branch_id}) == [branch_id]
 
 
 def test_release_signature_roundtrip_and_tamper_rejection():
