@@ -34,6 +34,7 @@ from app.services.accounting import account, settle_receivable
 from app.services.audit import audit
 from app.services.common import money
 from app.services.inventory import LOW_STOCK_QUANTITY, adjust_stock, allocate_stock_batches
+from app.services.promotions import evaluate_basket
 from app.services.store import (
     award_sale_loyalty,
     loyalty_redemption_discount,
@@ -111,7 +112,7 @@ def _refund_allocations(sale: Sale, quantities_prices: list[tuple[Decimal, Decim
     recomputation of a return's allocation identical.
     """
     subtotal = Decimal(sale.subtotal or 0)
-    discount = Decimal(sale.discount or 0)
+    discount = Decimal(sale.discount or 0) + Decimal(sale.promotion_discount or 0)
     tax_rate = Decimal(sale.tax_rate or 0)
     parts: list[tuple[Decimal, Decimal]] = []
     for quantity, unit_price in quantities_prices:
@@ -978,16 +979,23 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
         line_total = money(unit_price * quantity)
         subtotal += line_total
         prepared.append((product, product_id, quantity, unit_price, line_total, unit_cost, allocations))
+    # Automatic promotions are evaluated server-side from the configured
+    # register: the client cannot post an inflated discount by editing its
+    # own basket, and overlapping promotions never stack (best wins).
+    promotion_discount, promotions_by_line = await evaluate_basket(
+        db, tenant_id, branch_id,
+        [{"product": item[0], "quantity": item[2], "unit_price": item[3]} for item in prepared],
+    )
     discount = money(payload.get("discount", 0))
     if discount and not (payload.get("discount_reason") or "").strip():
         raise ValueError("a discount requires a reason")
     loyalty_points_to_redeem = Decimal(str(payload.get("loyalty_points_to_redeem") or 0))
     loyalty_discount = await loyalty_redemption_discount(
         db, tenant_id, uuid.UUID(str(customer_id)) if customer_id else None,
-        loyalty_points_to_redeem, subtotal - discount,
+        loyalty_points_to_redeem, subtotal - discount - promotion_discount,
     )
     discount += loyalty_discount
-    taxable_amount = money(subtotal - discount)
+    taxable_amount = money(subtotal - discount - promotion_discount)
     # Tax is a declared tenant policy, not a per-request knob: a rate must be
     # approved in the tax-rate register before any sale can charge it. Without
     # this, an empty register would let a client post an arbitrary VAT
@@ -1035,7 +1043,7 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
                 employee_id=uuid.UUID(str(employee_id)) if employee_id else None,
                 cash_session_id=cash_session.id,
                 receipt_number=receipt, client_request_id=client_request_id,
-                subtotal=subtotal, discount=discount,
+                subtotal=subtotal, discount=discount, promotion_discount=promotion_discount,
                 discount_reason=("; ".join(item for item in [
                     (payload.get("discount_reason") or "").strip(),
                     f"Loyalty redemption ({loyalty_points_to_redeem} points)" if loyalty_points_to_redeem else "",
@@ -1061,8 +1069,11 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
     low_stock = []
     reported_low_stock: set[uuid.UUID] = set()
     total_cost = Decimal(0)
-    for product, product_id, quantity, unit_price, line_total, unit_cost, allocations in prepared:
+    for line_index, (product, product_id, quantity, unit_price, line_total, unit_cost, allocations) in enumerate(prepared):
+        applied_promotion_id, line_promo_discount = promotions_by_line.get(line_index, (None, Decimal("0.00")))
         sale_line = SaleLine(sale_id=sale.id, product_id=product_id, quantity=quantity,
+                             promotion_id=applied_promotion_id,
+                             line_discount=line_promo_discount,
                              unit_price=unit_price, unit_cost=unit_cost, line_total=line_total)
         db.add(sale_line)
         await db.flush()
@@ -1130,6 +1141,7 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
     await audit(db, tenant_id, "sale.posted", "sale", str(sale.id), {
         "receipt_number": receipt, "total": str(total), "line_count": len(lines),
         "cash_point_number": cash_point.number, "discount": str(discount),
+        "promotion_discount": str(promotion_discount),
         "loyalty_points_redeemed": str(loyalty_points_to_redeem),
         "discount_reason": sale.discount_reason, "tax_rate": str(tax_rate),
         "tax_amount": str(tax_amount), "price_override_reason": payload.get("price_override_reason"),
@@ -1137,6 +1149,7 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
     }, device_id)
     return {"sale_id": str(sale.id), "receipt_number": receipt,
             "cash_point_number": cash_point.number, "total": str(total),
+            "promotion_discount": str(promotion_discount),
             "low_stock": low_stock, "duplicate": False}
 
 

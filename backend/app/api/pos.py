@@ -239,7 +239,8 @@ async def download_pos_offline_catalog(branch_id: uuid.UUID, actor: CurrentActor
                            StockBalance.branch_id == branch_id)).where(*filters).order_by(
         Product.name, Product.sku).limit(5000))).all()
     return [{"id": str(product.id), "stock_code": product.sku, "name": product.name,
-             "barcode": product.barcode, "selling_price": str(product.selling_price),
+             "barcode": product.barcode, "category": product.category,
+             "selling_price": str(product.selling_price),
              "active": product.active, "available_quantity": str(balance.quantity if balance else 0)}
             for product, balance in rows]
 

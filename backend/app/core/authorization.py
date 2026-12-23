@@ -73,6 +73,8 @@ PERMISSIONS: dict[str, str] = {
     "cash_sessions.close": "Close cashier sessions",
     "sales.discount": "Apply discounts",
     "sales.price_override": "Override sale prices",
+    "promotions.read": "Read the promotion register",
+    "promotions.manage": "Create and edit automatic checkout promotions",
     # Capability codes: management operations previously gated by inline role
     # allowlists. Every new code is automatically granted to owner/admin and
     # platform roles via set(PERMISSIONS); custom roles may be granted them
@@ -102,7 +104,7 @@ DEFAULT_ROLE_PERMISSIONS = {
                   "payroll.remit"},
     "cashier": {
         "catalog.branch.read", "sales.create", "inventory.read", "cash_sessions.open",
-        "cash_sessions.close",
+        "cash_sessions.close", "promotions.read",
     },
     "staff": {"inventory.read"},
 }
@@ -133,10 +135,12 @@ GLOBAL_ROLE_PERMISSIONS = {
     # owner/admin-only actions under the previous inline role checks, and the
     # prefix grant must not silently widen them.
     "store_manager": permission_prefixes("catalog.", "inventory.", "sales.", "purchasing.",
-                                          "cash_sessions.", "customers.", "crm.", "reports.")
+                                          "cash_sessions.", "customers.", "crm.", "reports.",
+                                          "promotions.")
     - PURCHASING_MANAGEMENT_CAPABILITIES | {"accounting.read"},
     "store_cashier": {"catalog.branch.read", "sales.create", "sales.discount", "inventory.read",
-                       "cash_sessions.open", "cash_sessions.close", "customers.read"},
+                       "cash_sessions.open", "cash_sessions.close", "customers.read",
+                       "promotions.read"},
     "inventory_clerk": {"inventory.read", "inventory.receive", "inventory.adjust",
                          "purchasing.read", "purchasing.receive", "catalog.product.create"},
 }
@@ -276,6 +280,7 @@ async def _evaluate(db: AsyncSession, actor: CurrentActor, permission_code: str,
         raise HTTPException(403, "active tenant membership required")
     module = next((name for prefix, name in (
         ("sales.", "store"), ("cash_sessions.", "store"), ("customers.", "store"), ("crm.", "store"),
+        ("promotions.", "store"),
         ("purchasing.", "store"), ("inventory.", "inventory"),
         ("catalog.product.", "store"),
         ("accounting.", "accounting"), ("expenses.", "accounting"),

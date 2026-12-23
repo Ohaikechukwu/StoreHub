@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, UUIDAuditMixin
@@ -92,3 +92,32 @@ class Expense(UUIDAuditMixin, Base):
     tax_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
     payment_method: Mapped[str] = mapped_column(String(30), default="cash")
     status: Mapped[str] = mapped_column(String(20), default="posted")
+
+
+class Promotion(UUIDAuditMixin, Base):
+    """A tenant-configured price promotion applied automatically at checkout.
+
+    The engine is best-discount-wins per sale line: overlapping promotions
+    never stack, so a posted receipt's discount is always explainable as the
+    single best eligible promotion for that line.
+    """
+
+    __tablename__ = "promotions"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    # Null targets every branch; a value scopes the promotion to one branch.
+    branch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("branches.id"), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    # percent_off: value is 0-100 off the line total; amount_off: value is a
+    # flat per-unit discount capped at the unit price.
+    kind: Mapped[str] = mapped_column(String(20))
+    value: Mapped[Decimal] = mapped_column(Numeric(10, 4))
+    # product: scope_values holds product IDs; category: holds category names.
+    scope_type: Mapped[str] = mapped_column(String(20))
+    scope_values: Mapped[list] = mapped_column(JSON, default=list)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    __table_args__ = (
+        Index("ix_promotions_tenant_active", "tenant_id", "active"),
+        Index("ix_promotions_tenant_window", "tenant_id", "starts_at", "ends_at"),
+    )

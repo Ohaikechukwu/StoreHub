@@ -24,6 +24,9 @@ class Sale(UUIDAuditMixin, Base):
     status: Mapped[str] = mapped_column(String(20), default="posted")
     subtotal: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     discount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    # Automatic best-wins promotion discount, separate from the cashier's
+    # manual discount so reports can distinguish negotiated from configured.
+    promotion_discount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
     discount_reason: Mapped[str | None] = mapped_column(String(240), nullable=True)
     tax_rate: Mapped[Decimal] = mapped_column(Numeric(6, 3), default=0)
     tax_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
@@ -101,8 +104,15 @@ class SaleLine(UUIDAuditMixin, Base):
     __tablename__ = "sale_lines"
     sale_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sales.id"), index=True)
     product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"))
+    # The promotion that produced the best line discount at checkout, kept on
+    # the line so receipts and reports can show which deal applied.
+    promotion_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("promotions.id"), nullable=True, index=True)
     quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
     unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    # Total promotion discount granted to this line (never includes the
+    # cashier's manual sale-level discount, which stays on Sale.discount).
+    line_discount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
     # Snapshot the cost at checkout so subsequent supplier-price changes do
     # not rewrite historical margin. Historic receipts intentionally remain
     # null until their source cost can be reconciled.

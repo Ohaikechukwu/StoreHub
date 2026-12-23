@@ -51,7 +51,7 @@ from app.models.sales import (
 from app.models.security import AuthEvent, AuthSession, SecurityEmailDelivery, SecurityToken
 from app.models.store import (Customer, CustomerFollowUp, CustomerLoyaltyAccount,
                               CustomerNote, Expense, LoyaltyProgram,
-                              LoyaltyTransaction, TaxRate)
+                              LoyaltyTransaction, Promotion, TaxRate)
 from app.models.sync import SyncCommand, SyncConflict, SyncDevice, SyncOutbox, SyncOutboxPosition
 from app.models.edge import (EdgeReplicationCheckpoint, EdgeReplicationInbox,
                              EdgeReplicationOutbox, LocalReplicationOutbox,
