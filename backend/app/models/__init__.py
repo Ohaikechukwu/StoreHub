@@ -44,6 +44,8 @@ from app.models.sales import (
                                    HeldSale,
                                    HeldSaleLine,
                                    Payment,
+                                   Quote,
+                                   QuoteLine,
                                    Sale,
                                    SaleLine,
                                    SaleReturn,

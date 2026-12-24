@@ -1,8 +1,8 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, UUIDAuditMixin
@@ -150,3 +150,39 @@ class HeldSaleLine(UUIDAuditMixin, Base):
     product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"))
     quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
     unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+
+
+class Quote(UUIDAuditMixin, Base):
+    """A pro-forma quote: priced intent to buy, with no stock or ledger effect.
+
+    Quotes age into expired on their valid_until date, and a converted quote
+    records the sale that honoured it. Until conversion, nothing here touches
+    inventory or accounting — that is what makes a quote safe to hand out.
+    """
+
+    __tablename__ = "quotes"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"), index=True)
+    quote_number: Mapped[str] = mapped_column(String(80), unique=True)
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("customers.id"), nullable=True, index=True)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="draft", index=True)
+    subtotal: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    discount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    discount_reason: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    tax_rate: Mapped[Decimal] = mapped_column(Numeric(6, 3), default=0)
+    tax_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    total: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    valid_until: Mapped[date] = mapped_column(Date)
+    notes: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    converted_sale_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("sales.id"), nullable=True, index=True)
+
+
+class QuoteLine(UUIDAuditMixin, Base):
+    __tablename__ = "quote_lines"
+    quote_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("quotes.id"), index=True)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    line_total: Mapped[Decimal] = mapped_column(Numeric(14, 2))

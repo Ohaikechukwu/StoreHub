@@ -1152,6 +1152,12 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
         "tax_amount": str(tax_amount), "price_override_reason": payload.get("price_override_reason"),
         "payments": [{"method": item["method"], "amount": str(money(item["amount"]))} for item in payments],
     }, device_id)
+    if payload.get("quote_id"):
+        # Stamp the quote exactly once; a race with another conversion rolls
+        # this sale back so a quote can never turn into two receipts.
+        from app.services.quotes import mark_quote_converted
+        await mark_quote_converted(db, tenant_id, uuid.UUID(str(payload["quote_id"])),
+                                   sale.id, device_id)
     return {"sale_id": str(sale.id), "receipt_number": receipt,
             "cash_point_number": cash_point.number, "total": str(total),
             "promotion_discount": str(promotion_discount),

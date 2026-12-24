@@ -74,6 +74,8 @@ PERMISSIONS: dict[str, str] = {
     "sales.discount": "Apply discounts",
     "sales.price_override": "Override sale prices",
     "promotions.read": "Read the promotion register",
+    "quotes.read": "Read quotes and pro-forma invoices",
+    "quotes.manage": "Create and manage quotes",
     "promotions.manage": "Create and edit automatic checkout promotions",
     # Capability codes: management operations previously gated by inline role
     # allowlists. Every new code is automatically granted to owner/admin and
@@ -104,7 +106,7 @@ DEFAULT_ROLE_PERMISSIONS = {
                   "payroll.remit"},
     "cashier": {
         "catalog.branch.read", "sales.create", "inventory.read", "cash_sessions.open",
-        "cash_sessions.close", "promotions.read",
+        "cash_sessions.close", "promotions.read", "quotes.read",
     },
     "staff": {"inventory.read"},
 }
@@ -136,11 +138,11 @@ GLOBAL_ROLE_PERMISSIONS = {
     # prefix grant must not silently widen them.
     "store_manager": permission_prefixes("catalog.", "inventory.", "sales.", "purchasing.",
                                           "cash_sessions.", "customers.", "crm.", "reports.",
-                                          "promotions.")
+                                          "promotions.", "quotes.")
     - PURCHASING_MANAGEMENT_CAPABILITIES | {"accounting.read"},
     "store_cashier": {"catalog.branch.read", "sales.create", "sales.discount", "inventory.read",
                        "cash_sessions.open", "cash_sessions.close", "customers.read",
-                       "promotions.read"},
+                       "promotions.read", "quotes.read"},
     "inventory_clerk": {"inventory.read", "inventory.receive", "inventory.adjust",
                          "purchasing.read", "purchasing.receive", "catalog.product.create"},
 }
@@ -280,7 +282,7 @@ async def _evaluate(db: AsyncSession, actor: CurrentActor, permission_code: str,
         raise HTTPException(403, "active tenant membership required")
     module = next((name for prefix, name in (
         ("sales.", "store"), ("cash_sessions.", "store"), ("customers.", "store"), ("crm.", "store"),
-        ("promotions.", "store"),
+        ("promotions.", "store"), ("quotes.", "store"),
         ("purchasing.", "store"), ("inventory.", "inventory"),
         ("catalog.product.", "store"),
         ("accounting.", "accounting"), ("expenses.", "accounting"),
