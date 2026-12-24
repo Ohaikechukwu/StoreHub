@@ -314,3 +314,54 @@ async def reverse_sale_loyalty(db: AsyncSession, tenant_id: uuid.UUID, sale: Sal
                 db.add(LoyaltyTransaction(tenant_id=tenant_id, customer_id=sale.customer_id, account_id=account.id,
                                           sale_id=sale.id, sale_return_id=sale_return_id, transaction_type="restore",
                                           points=restored, note="Points restored for sale return"))
+
+
+async def expire_loyalty_points_once(db: AsyncSession,
+                                     tenant_id: uuid.UUID | None = None) -> dict[str, Any]:
+    """Retire earned points whose expiry date has passed, per account.
+
+    FIFO-approximating standard: an account's expired pool is the sum of
+    earned points stamped with a past ``expires_at``, minus points already
+    retired by earlier expiry passes. Never drives a balance negative — a
+    customer who already spent the points simply has nothing left to expire.
+    Returns counters for the maintenance worker log.
+    """
+    from sqlalchemy import func
+    now = datetime.now(timezone.utc)
+    scope = [LoyaltyTransaction.tenant_id == tenant_id] if tenant_id else []
+    expired_earn = {account_id: Decimal(total or 0) for account_id, total in (await db.execute(
+        select(LoyaltyTransaction.account_id, func.sum(LoyaltyTransaction.points)).where(
+            *scope, LoyaltyTransaction.transaction_type == "earn",
+            LoyaltyTransaction.expires_at.is_not(None),
+            LoyaltyTransaction.expires_at <= now,
+        ).group_by(LoyaltyTransaction.account_id))).all()}
+    if not expired_earn:
+        return {"accounts": 0, "expired_points": "0"}
+    already_expired = {account_id: Decimal(total or 0) for account_id, total in (await db.execute(
+        select(LoyaltyTransaction.account_id, func.sum(func.abs(LoyaltyTransaction.points))).where(
+            *scope, LoyaltyTransaction.transaction_type == "expire",
+        ).group_by(LoyaltyTransaction.account_id))).all()} if expired_earn else {}
+    accounts = {account.id: account for account in (await db.scalars(
+        select(CustomerLoyaltyAccount).where(
+            CustomerLoyaltyAccount.id.in_(list(expired_earn))).with_for_update())).all()}
+    total_expired = Decimal(0)
+    touched = 0
+    for account_id, expired_total in expired_earn.items():
+        account = accounts.get(account_id)
+        if not account:
+            continue
+        candidate = expired_total - already_expired.get(account_id, Decimal(0))
+        applied = min(candidate, Decimal(account.points_balance))
+        if applied <= 0:
+            continue
+        account.points_balance = Decimal(account.points_balance) - applied
+        db.add(LoyaltyTransaction(tenant_id=account.tenant_id, customer_id=account.customer_id,
+                                  account_id=account.id, transaction_type="expire",
+                                  points=-applied, note="Points expired"))
+        total_expired += applied
+        touched += 1
+        await audit(db, account.tenant_id, "crm.loyalty_expired", "customer_loyalty_account",
+                    str(account.id), {"points": str(applied),
+                                      "customer_id": str(account.customer_id)}, None)
+    await db.commit()
+    return {"accounts": touched, "expired_points": str(total_expired)}

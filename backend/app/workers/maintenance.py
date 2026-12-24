@@ -33,6 +33,10 @@ async def prune_events() -> dict[str, int]:
             result = await db.execute(delete(model).where(model.created_at < cutoff))
             counts[model.__tablename__] = result.rowcount or 0
         await db.commit()
+        # Retire expired loyalty points on the same maintenance cadence so
+        # configured expiry rules are actually enforced, not just stamped.
+        from app.services.store import expire_loyalty_points_once
+        counts["loyalty_expiry"] = await expire_loyalty_points_once(db)
         return counts
 
 
