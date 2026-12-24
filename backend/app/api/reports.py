@@ -9,7 +9,7 @@ from app.core.security import CurrentActor, assert_branch_access, current_actor
 from app.db.session import get_db
 from app.services.dashboard import (management_dashboard, normalise_period, staff_dashboard,
                                     tenant_reporting_context)
-from app.services.reports import (accounting_report, inventory_report,
+from app.services.reports import (accounting_report, inventory_report, vat_report,
                                   purchasing_report, sales_report,
                                   cash_reconciliation_report, stock_movement_report,
                                   aged_ledger_report)
@@ -112,6 +112,16 @@ async def stock_movements(start: date | None = None, end: date | None = None,
     period_start, period_end, reporting_timezone = await report_period(db, actor, start, end)
     return await stock_movement_report(db, actor.tenant_id, period_start, period_end,
                                        branch_id, reporting_timezone, limit)
+
+
+@router.get("/vat")
+async def vat(start: date | None = None, end: date | None = None,
+              actor: CurrentActor = Depends(current_actor),
+              db: AsyncSession = Depends(get_db)):
+    """Period VAT return: output VAT on sales vs input VAT on expenses."""
+    await authorize(db, actor, "reports.read")
+    period_start, period_end, reporting_timezone = await report_period(db, actor, start, end)
+    return await vat_report(db, actor.tenant_id, period_start, period_end, reporting_timezone)
 
 
 @router.get("/purchasing")

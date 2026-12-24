@@ -14,6 +14,7 @@ from app.models.catalog import Product
 from app.models.inventory import ProductBatch, StockBalance, StockMovement
 from app.models.purchasing import PurchaseOrder
 from app.models.sales import CashSession, Payment, Sale, SaleLine, SaleReturn, SaleReturnLine
+from app.services.common import money
 from app.services.inventory import LOW_STOCK_QUANTITY
 
 
@@ -303,3 +304,41 @@ async def cash_reconciliation_report(db: AsyncSession, tenant_id: uuid.UUID,
                           "variance": str(session.closing_cash - session.expected_cash)
                           if session.closing_cash is not None and session.expected_cash is not None else None}
                          for session in sessions]}
+
+
+async def vat_report(db: AsyncSession, tenant_id: uuid.UUID,
+                     start: date | None = None, end: date | None = None,
+                     reporting_timezone: ZoneInfo = ZoneInfo("Africa/Lagos")) -> dict[str, Any]:
+    """A period VAT return: output VAT charged on sales, input VAT paid on
+    expenses, and the net position payable to (or recoverable from) the
+    revenue authority.
+
+    Purchase-side VAT is captured wherever the company records it today —
+    expense records carry a tax amount; supplier invoices post at their
+    invoiced total, so purchase VAT appears only once expense capture covers
+    it. The report is honest about its sources so the figure reconciles.
+    """
+    from app.models.store import Expense
+    lower, upper = _bounds(start, end, reporting_timezone)
+    output_filters = [Sale.tenant_id == tenant_id, Sale.status != "voided"]
+    input_filters = [Expense.tenant_id == tenant_id, Expense.status == "posted"]
+    if lower:
+        output_filters.append(Sale.created_at >= lower)
+        input_filters.append(Expense.created_at >= lower)
+    if upper:
+        output_filters.append(Sale.created_at <= upper)
+        input_filters.append(Expense.created_at <= upper)
+    output_vat = await db.scalar(select(func.coalesce(func.sum(Sale.tax_amount), 0)).where(*output_filters))
+    input_vat = await db.scalar(select(func.coalesce(func.sum(Expense.tax_amount), 0)).where(*input_filters))
+    sales_count = await db.scalar(select(func.count(Sale.id)).where(*output_filters))
+    expense_count = await db.scalar(select(func.count(Expense.id)).where(*input_filters))
+    output_value = money(output_vat or 0)
+    input_value = money(input_vat or 0)
+    return {
+        "period": {"start": start.isoformat() if start else None,
+                   "end": end.isoformat() if end else None},
+        "output_vat": str(output_value), "output_sales_count": int(sales_count or 0),
+        "input_vat": str(input_value), "input_expense_count": int(expense_count or 0),
+        "net_vat_payable": str(money(output_value - input_value)),
+        "sources": {"output": "sales receipts", "input": "expense records"},
+    }
