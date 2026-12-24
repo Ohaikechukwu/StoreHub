@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import JournalEntry, JournalLine, Payable
 from app.models.catalog import Product, ProductPriceHistory
-from app.models.inventory import ProductBatch, StockBalance
+from app.models.inventory import ProductBatch, StockBalance, StockMovement
 from app.models.organization import Branch
 from app.models.purchasing import PurchaseOrder, PurchaseOrderLine, Supplier
 from app.services import product_category as category_register
@@ -17,7 +17,8 @@ from app.services.accounting import account
 from app.services.audit import audit
 from app.services.catalog import supplied_or_generated_sku
 from app.services.common import money
-from app.services.inventory import _allocate_batch_numbers, _expiry_date, adjust_stock
+from app.services.inventory import (_allocate_batch_numbers, _expiry_date, adjust_stock,
+                                    allocate_stock_batches)
 
 
 async def generate_supplier_code(db: AsyncSession, tenant_id: uuid.UUID) -> str:
@@ -915,3 +916,217 @@ async def draft_purchase_order_from_suggestions(db: AsyncSession, tenant_id: uui
         "notes": payload.get("notes") or "Raised from reorder suggestions",
     }
     return await create_purchase_order(db, tenant_id, payload, device_id)
+
+
+async def create_supplier_return(db: AsyncSession, tenant_id: uuid.UUID,
+                                 payload: dict[str, Any], user_id: uuid.UUID,
+                                 device_id: str) -> dict[str, Any]:
+    """Return goods to a supplier: stock leaves at cost, money follows.
+
+    ``credit_note`` reduces what the company owes that supplier (the debit
+    note), ``cash`` records money the supplier owes back. Stock allocation is
+    FEFO with expired stock allowed — returning expired goods is the point.
+    """
+    branch_id = uuid.UUID(str(payload["branch_id"]))
+    supplier_id = uuid.UUID(str(payload["supplier_id"]))
+    refund_method = payload.get("refund_method") or "credit_note"
+    if refund_method not in {"credit_note", "cash"}:
+        raise ValueError("refund method must be credit_note or cash")
+    reason = (payload.get("reason") or "").strip()
+    if not reason:
+        raise ValueError("a supplier return requires a reason")
+    lines = payload.get("lines") or []
+    if not lines:
+        raise ValueError("a supplier return requires at least one line")
+    branch = await db.scalar(select(Branch).where(
+        Branch.id == branch_id, Branch.tenant_id == tenant_id))
+    supplier = await db.scalar(select(Supplier).where(
+        Supplier.id == supplier_id, Supplier.tenant_id == tenant_id))
+    if not branch or not branch.active or not supplier:
+        raise ValueError("branch or supplier is not available in this company")
+
+    total = Decimal(0)
+    prepared = []
+    for raw in lines:
+        product_id = uuid.UUID(str(raw["product_id"]))
+        quantity = Decimal(str(raw["quantity"]))
+        if quantity <= 0:
+            raise ValueError("return quantities must be positive")
+        product = await db.scalar(select(Product).where(
+            Product.id == product_id, Product.tenant_id == tenant_id))
+        if not product:
+            raise ValueError("product is not available in this company")
+        unit_cost = money(raw.get("unit_cost") if raw.get("unit_cost") is not None
+                          else product.cost_price)
+        allocations = await allocate_stock_batches(
+            db, tenant_id, branch_id, product_id, quantity, product,
+            include_expired=True)
+        line_total = money(unit_cost * quantity)
+        total += line_total
+        prepared.append((product_id, quantity, unit_cost, line_total, allocations))
+    total = money(total)
+
+    from app.models.purchasing import SupplierReturn, SupplierReturnLine
+    return_id = uuid.UUID(str(payload["supplier_return_id"])) if payload.get("supplier_return_id") else uuid.uuid4()
+    return_number = payload.get("return_number") or f"SR-{datetime.now(timezone.utc):%Y%m%d}-{return_id.hex[:8].upper()}"
+    supplier_return = SupplierReturn(
+        id=return_id, tenant_id=tenant_id, branch_id=branch_id, supplier_id=supplier_id,
+        return_number=return_number, refund_method=refund_method, reason=reason,
+        total=total, status="posted")
+    try:
+        async with db.begin_nested():
+            db.add(supplier_return)
+            await db.flush()
+    except IntegrityError:
+        if payload.get("supplier_return_id"):
+            existing = await db.get(SupplierReturn, return_id)
+            if existing:
+                return {"supplier_return_id": str(existing.id),
+                        "return_number": existing.return_number,
+                        "total": str(existing.total), "duplicate": True}
+        raise
+    for product_id, quantity, unit_cost, line_total, allocations in prepared:
+        line = SupplierReturnLine(supplier_return_id=supplier_return.id, product_id=product_id,
+                                  quantity=quantity, unit_cost=unit_cost, line_total=line_total)
+        db.add(line)
+        await db.flush()
+        for allocation in allocations:
+            await adjust_stock(db, tenant_id, {
+                "branch_id": str(branch_id), "product_id": str(product_id),
+                "quantity": str(-allocation["quantity"]),
+                "batch_number": allocation["batch_number"],
+                "unit_cost": str(allocation["unit_cost"]),
+                "movement_type": "supplier_return", "reason": return_number,
+            }, device_id, "supplier_return_line", line.id)
+
+    inventory = await account(db, tenant_id, "1200", "Inventory", "asset")
+    accounts_payable = await account(db, tenant_id, "2000", "Accounts payable", "liability")
+    journal = JournalEntry(tenant_id=tenant_id, reference_type="supplier_return",
+                           reference_id=supplier_return.id,
+                           description=f"Supplier return {return_number} ({supplier.name})")
+    db.add(journal)
+    await db.flush()
+    if refund_method == "credit_note":
+        # Reduce what we owe the supplier: apply against their oldest open
+        # payables first so supplier balances stay document-accurate.
+        remaining = total
+        payables = (await db.scalars(select(Payable).where(
+            Payable.tenant_id == tenant_id, Payable.supplier_id == supplier_id,
+            Payable.status.in_(["open", "partially_paid"])).order_by(
+            Payable.created_at).with_for_update())).all()
+        for payable in payables:
+            if remaining <= 0:
+                break
+            outstanding = money(Decimal(payable.amount) - Decimal(payable.paid_amount or 0))
+            applied = min(outstanding, remaining)
+            payable.paid_amount = money(Decimal(payable.paid_amount or 0) + applied)
+            if Decimal(payable.paid_amount) >= Decimal(payable.amount):
+                payable.status = "paid"
+            elif payable.status == "open":
+                payable.status = "partially_paid"
+            remaining = money(remaining - applied)
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=accounts_payable.id,
+                           debit=total, credit=0))
+    else:
+        cash = await account(db, tenant_id, "1100", "Cash at bank", "asset")
+        db.add(JournalLine(journal_entry_id=journal.id, account_id=cash.id,
+                           debit=total, credit=0))
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id,
+                       debit=0, credit=total))
+    await audit(db, tenant_id, "supplier_return.posted", "supplier_return",
+                str(supplier_return.id), {
+                    "return_number": return_number, "supplier": supplier.name,
+                    "refund_method": refund_method, "total": str(total), "reason": reason,
+                }, device_id or str(user_id))
+    return {"supplier_return_id": str(supplier_return.id),
+            "return_number": return_number, "total": str(total), "status": "posted"}
+
+
+async def void_supplier_return(db: AsyncSession, tenant_id: uuid.UUID, return_id: uuid.UUID,
+                               reason: str, device_id: str) -> dict[str, Any]:
+    """Void an erroneous supplier return: stock comes back, money reverses."""
+    from app.models.purchasing import SupplierReturn, SupplierReturnLine
+    supplier_return = await db.scalar(select(SupplierReturn).where(
+        SupplierReturn.id == return_id, SupplierReturn.tenant_id == tenant_id).with_for_update())
+    if not supplier_return or supplier_return.status != "posted":
+        raise ValueError("supplier return is not available to void")
+    lines = (await db.scalars(select(SupplierReturnLine).where(
+        SupplierReturnLine.supplier_return_id == supplier_return.id))).all()
+    for line in lines:
+        # Undo exactly what the posting removed, batch by batch.
+        movements = (await db.scalars(select(StockMovement).where(
+            StockMovement.reference_type == "supplier_return_line",
+            StockMovement.reference_id == line.id))).all()
+        outbound = [movement for movement in movements if Decimal(movement.quantity or 0) < 0]
+        if outbound:
+            for movement in outbound:
+                await adjust_stock(db, tenant_id, {
+                    "branch_id": str(supplier_return.branch_id),
+                    "product_id": str(line.product_id),
+                    "quantity": str(-Decimal(movement.quantity)),
+                    "batch_number": movement.batch_number,
+                    "unit_cost": str(movement.unit_cost or line.unit_cost),
+                    "movement_type": "supplier_return_void", "reason": reason,
+                }, device_id, "supplier_return_void", supplier_return.id)
+        else:
+            await adjust_stock(db, tenant_id, {
+                "branch_id": str(supplier_return.branch_id), "product_id": str(line.product_id),
+                "quantity": str(Decimal(line.quantity)), "batch_number": None,
+                "unit_cost": str(line.unit_cost), "movement_type": "supplier_return_void",
+                "reason": reason,
+            }, device_id, "supplier_return_void", supplier_return.id)
+
+    inventory = await account(db, tenant_id, "1200", "Inventory", "asset")
+    accounts_payable = await account(db, tenant_id, "2000", "Accounts payable", "liability")
+    settlement_account = (accounts_payable if supplier_return.refund_method == "credit_note"
+                          else await account(db, tenant_id, "1100", "Cash at bank", "asset"))
+    journal = JournalEntry(tenant_id=tenant_id, reference_type="supplier_return_void",
+                           reference_id=supplier_return.id,
+                           description=f"Voided supplier return {supplier_return.return_number}: {reason}")
+    db.add(journal)
+    await db.flush()
+    total = Decimal(supplier_return.total)
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=inventory.id, debit=total, credit=0))
+    db.add(JournalLine(journal_entry_id=journal.id, account_id=settlement_account.id,
+                       debit=0, credit=total))
+    if supplier_return.refund_method == "credit_note":
+        # Give the reversal back to the supplier's open balance: their oldest
+        # partially-paid document first, else a fresh payable row.
+        payable = (await db.scalars(select(Payable).where(
+            Payable.tenant_id == tenant_id, Payable.supplier_id == supplier_return.supplier_id,
+            Payable.status == "partially_paid").order_by(Payable.created_at).limit(1))).first()
+        if payable:
+            payable.paid_amount = money(Decimal(payable.paid_amount or 0) - total)
+            if Decimal(payable.paid_amount) <= 0:
+                payable.paid_amount = money(0)
+                payable.status = "open"
+        else:
+            db.add(Payable(tenant_id=tenant_id, supplier_id=supplier_return.supplier_id,
+                           reference=supplier_return.return_number,
+                           description=f"Reversed supplier return {supplier_return.return_number}",
+                           amount=total, paid_amount=0, status="open",
+                           branch_id=supplier_return.branch_id, due_date=date.today(),
+                           source_type="supplier_return_void", source_id=supplier_return.id,
+                           source_journal_entry_id=journal.id))
+    supplier_return.status = "voided"
+    await audit(db, tenant_id, "supplier_return.voided", "supplier_return",
+                str(supplier_return.id), {"return_number": supplier_return.return_number,
+                                          "total": str(total), "reason": reason}, device_id)
+    return {"supplier_return_id": str(supplier_return.id), "status": "voided"}
+
+
+async def list_supplier_returns(db: AsyncSession, tenant_id: uuid.UUID,
+                                limit: int = 100) -> list[dict[str, Any]]:
+    """Recent supplier returns with supplier names for the returns register."""
+    from app.models.purchasing import SupplierReturn, SupplierReturnLine
+    rows = (await db.execute(
+        select(SupplierReturn, Supplier.name)
+        .join(Supplier, Supplier.id == SupplierReturn.supplier_id)
+        .where(SupplierReturn.tenant_id == tenant_id)
+        .order_by(SupplierReturn.created_at.desc()).limit(min(limit, 500)))).all()
+    return [{"id": str(item.id), "return_number": item.return_number,
+             "supplier_name": name, "branch_id": str(item.branch_id),
+             "refund_method": item.refund_method, "reason": item.reason,
+             "total": str(item.total), "status": item.status,
+             "created_at": item.created_at.isoformat() if item.created_at else None}
+            for item, name in rows]

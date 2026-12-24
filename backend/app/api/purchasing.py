@@ -33,6 +33,9 @@ from app.services.purchasing import (
     create_purchase_order,
     draft_purchase_order_from_suggestions,
     reorder_suggestions,
+    create_supplier_return,
+    void_supplier_return,
+    list_supplier_returns,
     create_supplier_invoice_draft,
     generate_supplier_code,
     post_supplier_invoice,
@@ -391,6 +394,45 @@ async def get_order(order_id: uuid.UUID, actor: CurrentActor = Depends(current_a
                        "batch_number": line.batch_number,
                        "expiry_date": line.expiry_date.isoformat() if line.expiry_date else None}
                       for line, product in lines]}
+
+
+@router.get("/supplier-returns")
+async def get_supplier_returns(limit: int = 100,
+                               actor: CurrentActor = Depends(current_actor),
+                               db: AsyncSession = Depends(get_db)):
+    """Recent supplier returns (debit notes and cash refunds)."""
+    await authorize(db, actor, "purchasing.read")
+    return await list_supplier_returns(db, actor.tenant_id, limit)
+
+
+@router.post("/supplier-returns")
+async def post_supplier_return(data: dict,
+                               actor: CurrentActor = Depends(current_actor),
+                               db: AsyncSession = Depends(get_db)):
+    """Return goods to a supplier; posts stock removal and the debit journal."""
+    await authorize(db, actor, "purchasing.create", request=data)
+    try:
+        result = await create_supplier_return(db, actor.tenant_id, data,
+                                              actor.user_id, str(actor.user_id))
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
+
+
+@router.post("/supplier-returns/{return_id}/void")
+async def cancel_supplier_return(return_id: uuid.UUID, data: dict,
+                                 actor: CurrentActor = Depends(current_actor),
+                                 db: AsyncSession = Depends(get_db)):
+    """Void a supplier return: stock comes back, the journal reverses."""
+    await authorize(db, actor, "purchasing.approve", request=data)
+    try:
+        result = await void_supplier_return(db, actor.tenant_id, return_id,
+                                            (data.get("reason") or "").strip(), str(actor.user_id))
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
 
 
 @router.get("/reorder-suggestions")

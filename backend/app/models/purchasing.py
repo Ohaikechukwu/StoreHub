@@ -50,3 +50,32 @@ class PurchaseOrderLine(UUIDAuditMixin, Base):
     # inventory only when the complete invoice is posted and balanced.
     batch_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
     expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+
+class SupplierReturn(UUIDAuditMixin, Base):
+    """Goods sent back to a supplier (a debit note once the supplier agrees).
+
+    Posting removes the stock from the branch at its recorded cost and
+    either reduces the money owed to that supplier (credit note) or records
+    a cash refund owed. Voids reverse both the stock and the journal.
+    """
+
+    __tablename__ = "supplier_returns"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"), index=True)
+    supplier_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("suppliers.id"), index=True)
+    return_number: Mapped[str] = mapped_column(String(80), unique=True)
+    refund_method: Mapped[str] = mapped_column(String(30), default="credit_note")
+    reason: Mapped[str] = mapped_column(String(240))
+    total: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    status: Mapped[str] = mapped_column(String(20), default="posted")
+
+
+class SupplierReturnLine(UUIDAuditMixin, Base):
+    __tablename__ = "supplier_return_lines"
+    supplier_return_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("supplier_returns.id"), index=True)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
+    unit_cost: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    line_total: Mapped[Decimal] = mapped_column(Numeric(14, 2))

@@ -26,7 +26,8 @@ from app.models.licensing import (
                                    TenantModuleLicense,
 )
 from app.models.organization import Branch, Employee, Tenant, TenantSettings
-from app.models.purchasing import PurchaseOrder, PurchaseOrderLine, Supplier
+from app.models.purchasing import (PurchaseOrder, PurchaseOrderLine, Supplier,
+                                   SupplierReturn, SupplierReturnLine)
 from app.models.payroll import (
                                    EmployeeCompensation,
                                    EmployeeLoan,
