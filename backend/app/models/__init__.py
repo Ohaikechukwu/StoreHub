@@ -50,7 +50,7 @@ from app.models.sales import (
                                    SaleReturnLine,
 )
 from app.models.security import AuthEvent, AuthSession, SecurityEmailDelivery, SecurityToken
-from app.models.store import (Customer, CustomerFollowUp, CustomerLoyaltyAccount,
+from app.models.store import (AlertDelivery, Customer, CustomerFollowUp, CustomerLoyaltyAccount,
                               CustomerNote, Expense, LoyaltyProgram,
                               LoyaltyTransaction, Promotion, TaxRate)
 from app.models.sync import SyncCommand, SyncConflict, SyncDevice, SyncOutbox, SyncOutboxPosition

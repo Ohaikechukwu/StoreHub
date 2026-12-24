@@ -11,6 +11,7 @@ from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.audit import AuditEvent
 from app.models.security import AuthEvent
+from app.models.organization import Tenant
 from app.models.sync import SyncOutbox
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,19 @@ async def prune_events() -> dict[str, int]:
         # configured expiry rules are actually enforced, not just stamped.
         from app.services.store import expire_loyalty_points_once
         counts["loyalty_expiry"] = await expire_loyalty_points_once(db)
+        # Operational alerts (low stock, daily summary, credit reminders) ride
+        # the same cycle; their own cooldowns decide what actually sends.
+        tenant_ids = (await db.scalars(select(Tenant.id))).all()
+        from app.services.alerts import run_all_alerts
+        sent = {"low_stock": 0, "daily_summary": 0, "credit_reminder": 0}
+        for tenant_id in tenant_ids:
+            try:
+                for kind, count in (await run_all_alerts(db, tenant_id)).items():
+                    sent[kind] += count
+            except Exception:
+                # One tenant's misconfigured provider must not starve the rest.
+                logger.exception("alert run failed for tenant %s", tenant_id)
+        counts["alerts_sent"] = sent
         return counts
 
 

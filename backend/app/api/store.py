@@ -98,6 +98,26 @@ def _loyalty_program_response(program: LoyaltyProgram | None) -> dict:
             "expiry_days": program.expiry_days if program else None}
 
 
+@router.get("/alert-settings")
+async def get_alert_settings(actor: CurrentActor = Depends(current_actor),
+                             db: AsyncSession = Depends(get_db)):
+    """Operational alert configuration: recipients, toggles, cooldowns."""
+    await authorize(db, actor, "catalog.settings.update")
+    from app.models.organization import TenantSettings
+    from app.services.alerts import alert_settings
+    saved = await db.scalar(select(TenantSettings).where(TenantSettings.tenant_id == actor.tenant_id))
+    return alert_settings(saved)
+
+
+@router.put("/alert-settings")
+async def save_alert_settings(data: dict,
+                              actor: CurrentActor = Depends(current_actor),
+                              db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "catalog.settings.update", request=data if isinstance(data, dict) else {})
+    from app.services.alerts import update_alert_settings
+    return await update_alert_settings(db, actor.tenant_id, data)
+
+
 @router.get("/crm/loyalty-program")
 async def get_loyalty_program(actor: CurrentActor = Depends(current_actor), db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "crm.read")

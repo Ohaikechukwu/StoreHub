@@ -124,3 +124,19 @@ class Promotion(UUIDAuditMixin, Base):
         Index("ix_promotions_tenant_active", "tenant_id", "active"),
         Index("ix_promotions_tenant_window", "tenant_id", "starts_at", "ends_at"),
     )
+
+
+class AlertDelivery(UUIDAuditMixin, Base):
+    """Dedupe ledger for operational alerts so daily digests stay daily.
+
+    ``dedupe_key`` is an arbitrary stable key per alert (a branch, a debtor,
+    or a date) — a repeated trigger within the cooldown updates the row
+    instead of sending again.
+    """
+
+    __tablename__ = "alert_deliveries"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    alert_type: Mapped[str] = mapped_column(String(40), index=True)
+    dedupe_key: Mapped[str] = mapped_column(String(200))
+    last_sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (UniqueConstraint("tenant_id", "alert_type", "dedupe_key", name="uq_alert_deliveries_key"),)
