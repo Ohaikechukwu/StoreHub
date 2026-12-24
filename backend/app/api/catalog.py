@@ -290,7 +290,8 @@ async def create_product(data: ProductCreate, db: AsyncSession = Depends(get_db)
 
 
 @router.get("/products")
-async def list_products(query: str | None = None, category: str | None = None,
+async def list_products(product_ids: list[uuid.UUID] = Query(default=[]),
+                        query: str | None = None, category: str | None = None,
                         include_inactive: bool = True, limit: int = 50, offset: int = 0,
                         actor: CurrentActor = Depends(current_actor),
                         db: AsyncSession = Depends(get_db)):
@@ -301,14 +302,16 @@ async def list_products(query: str | None = None, category: str | None = None,
     """
     await authorize(db, actor, "catalog.product.read")
     filters = [Product.tenant_id == actor.tenant_id]
-    if not include_inactive:
+    if product_ids:
+        filters.append(Product.id.in_(product_ids))
+    elif not include_inactive:
         filters.append(Product.active.is_(True))
     if category and category != "all":
         filters.append(func.lower(Product.category) == category.lower())
     search = product_search_filter(query, db.get_bind().dialect.name)
     if search is not None:
         filters.append(search)
-    limit = max(1, min(limit, 100))
+    limit = max(1, min(limit, 500 if product_ids else 100))
     offset = max(0, offset)
     total = await db.scalar(select(func.count()).select_from(Product).where(*filters))
     products = (await db.scalars(select(Product).where(*filters).order_by(
