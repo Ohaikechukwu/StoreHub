@@ -42,6 +42,8 @@ from app.models.sales import (
                                    CashPoint,
                                    CashSession,
                                    HeldSale,
+                                   GiftCard,
+                                   GiftCardTransaction,
                                    HeldSaleLine,
                                    Payment,
                                    Quote,

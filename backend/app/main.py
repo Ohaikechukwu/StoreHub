@@ -17,6 +17,7 @@ from app.api.purchasing import router as purchasing_router
 from app.api.pos import router as pos_router
 from app.api.promotions import router as promotions_router
 from app.api.quotes import router as quotes_router
+from app.api.gift_cards import router as gift_cards_router
 from app.api.employees import router as employees_router
 from app.api.accounting import router as accounting_router
 from app.api.store import router as store_router
@@ -104,6 +105,7 @@ app.include_router(purchasing_router, prefix="/api/v1")
 app.include_router(pos_router, prefix="/api/v1")
 app.include_router(promotions_router, prefix="/api/v1")
 app.include_router(quotes_router, prefix="/api/v1")
+app.include_router(gift_cards_router, prefix="/api/v1")
 app.include_router(employees_router, prefix="/api/v1")
 app.include_router(accounting_router, prefix="/api/v1")
 app.include_router(payroll_router, prefix="/api/v1")

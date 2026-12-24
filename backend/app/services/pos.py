@@ -54,6 +54,7 @@ TENDER_ACCOUNTS = {
     "bank_transfer": ("1020", "Bank transfer clearing", "asset"),
     "mobile_money": ("1030", "Mobile money clearing", "asset"),
     "credit": ("1100", "Accounts receivable", "asset"),
+    "gift_card": ("2210", "Gift card liability", "liability"),
 }
 
 WALKIN_CUSTOMER_NUMBER = "WALKIN"
@@ -1071,6 +1072,12 @@ async def create_sale(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str,
         return {"sale_id": str(previous.id), "receipt_number": previous.receipt_number,
                 "cash_point_number": cash_point.number, "total": str(previous.total),
                 "low_stock": [], "duplicate": True}
+    if any(payment["method"] == "gift_card" for payment in payments):
+        # After the sale exists and duplicates are resolved: any card failure
+        # here rolls the entire sale back, so a card is never debited for a
+        # receipt that was not posted.
+        from app.services.gift_cards import redeem_gift_cards_for_sale
+        await redeem_gift_cards_for_sale(db, tenant_id, payments, sale.id, device_id)
     low_stock = []
     reported_low_stock: set[uuid.UUID] = set()
     total_cost = Decimal(0)

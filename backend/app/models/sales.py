@@ -186,3 +186,35 @@ class QuoteLine(UUIDAuditMixin, Base):
     quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3))
     unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     line_total: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+
+
+class GiftCard(UUIDAuditMixin, Base):
+    """Prepaid store value: a liability while unspent, tender at checkout.
+
+    Issuing takes real money (Dr cash / Cr gift-card liability), redemption
+    is a payment tender (Dr liability / Cr revenue). Cards carry no expiry by
+    default; an expiry date is company policy when set.
+    """
+
+    __tablename__ = "gift_cards"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    code: Mapped[str] = mapped_column(String(60))
+    initial_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    balance: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("customers.id"), nullable=True, index=True)
+    issued_note: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    __table_args__ = (UniqueConstraint("tenant_id", "code", name="uq_gift_cards_tenant_code"),)
+
+
+class GiftCardTransaction(UUIDAuditMixin, Base):
+    __tablename__ = "gift_card_transactions"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    gift_card_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("gift_cards.id"), index=True)
+    transaction_type: Mapped[str] = mapped_column(String(20))  # issue | redeem | refund
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    balance_after: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    sale_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sales.id"), nullable=True, index=True)
+    note: Mapped[str | None] = mapped_column(String(240), nullable=True)
