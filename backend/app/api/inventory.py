@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, timedelta
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,7 +30,14 @@ from app.schemas.inventory import (
 )
 from app.services.inventory import (
     LOW_STOCK_QUANTITY,
+    cancel_stock_take,
+    create_stock_take,
+    export_stock_take,
+    finalize_stock_take,
+    list_stock_takes,
     post_stock_count,
+    save_stock_take_lines,
+    stock_take_details,
     receive_opening_stock,
     receive_stock,
     transfer_stock,
@@ -274,6 +281,90 @@ async def stock_count(data: StockCountCreate, actor: CurrentActor = Depends(curr
                                     branch_ids, payload)
     await db.commit()
     return result
+
+
+@router.post("/stock-takes")
+async def start_stock_take(data: dict, actor: CurrentActor = Depends(current_actor),
+                           db: AsyncSession = Depends(get_db)):
+    """Open a guided counting event with a frozen expected-quantity snapshot."""
+    await authorize(db, actor, "inventory.adjust", resource={"branch_id": str(data.get("branch_id"))})
+    try:
+        return await create_stock_take(db, actor.tenant_id, data, actor.user_id, str(actor.user_id))
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+
+
+@router.get("/stock-takes")
+async def list_all_stock_takes(status: str | None = None, limit: int = 50,
+                               actor: CurrentActor = Depends(current_actor),
+                               db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "inventory.read")
+    return await list_stock_takes(db, actor.tenant_id, status, limit)
+
+
+@router.get("/stock-takes/{take_id}")
+async def get_stock_take(take_id: uuid.UUID, actor: CurrentActor = Depends(current_actor),
+                         db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "inventory.read")
+    try:
+        return await stock_take_details(db, actor.tenant_id, take_id, reveal_expected=False)
+    except ValueError as caught:
+        raise HTTPException(404, str(caught)) from caught
+
+
+@router.post("/stock-takes/{take_id}/lines")
+async def save_take_lines(take_id: uuid.UUID, data: dict,
+                          actor: CurrentActor = Depends(current_actor),
+                          db: AsyncSession = Depends(get_db)):
+    """Save counted values (one line or a batch); repeatable while counting."""
+    await authorize(db, actor, "inventory.read")
+    try:
+        result = await save_stock_take_lines(db, actor.tenant_id, take_id,
+                                             data.get("entries") or [],
+                                             actor.user_id, str(actor.user_id))
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
+
+
+@router.post("/stock-takes/{take_id}/finalize")
+async def finalize_take(take_id: uuid.UUID, actor: CurrentActor = Depends(current_actor),
+                        db: AsyncSession = Depends(get_db)):
+    """Post the take: variances adjust stock and hit the ledger as one batch."""
+    await authorize(db, actor, "inventory.adjust")
+    try:
+        result = await finalize_stock_take(db, actor.tenant_id, take_id,
+                                           actor.user_id, str(actor.user_id))
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
+
+
+@router.post("/stock-takes/{take_id}/cancel")
+async def cancel_take(take_id: uuid.UUID, actor: CurrentActor = Depends(current_actor),
+                      db: AsyncSession = Depends(get_db)):
+    await authorize(db, actor, "inventory.adjust")
+    try:
+        result = await cancel_stock_take(db, actor.tenant_id, take_id,
+                                         actor.user_id, str(actor.user_id))
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
+
+
+@router.get("/stock-takes/{take_id}/sheet")
+async def export_take_sheet(take_id: uuid.UUID, expected: bool = Query(default=False),
+                            actor: CurrentActor = Depends(current_actor),
+                            db: AsyncSession = Depends(get_db)):
+    """Printable/importable count rows; expected quantities are blind-mode aware."""
+    await authorize(db, actor, "inventory.read")
+    try:
+        return await export_stock_take(db, actor.tenant_id, take_id, expected)
+    except ValueError as caught:
+        raise HTTPException(404, str(caught)) from caught
 
 
 @router.get("/counts")

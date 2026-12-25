@@ -16,6 +16,8 @@ from app.models.inventory import (
                                    StockCount,
                                    StockCountLine,
                                    StockMovement,
+                                   StockTake,
+                                   StockTakeLine,
                                    StockTransfer,
                                    StockTransferLine,
 )

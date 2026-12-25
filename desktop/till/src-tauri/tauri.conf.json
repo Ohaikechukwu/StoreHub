@@ -1,0 +1,17 @@
+{
+  "productName": "StoreHub Till",
+  "version": "0.1.0",
+  "identifier": "com.storehub.till",
+  "build": {},
+  "app": {
+    "windows": [
+      { "title": "StoreHub Till", "width": 1280, "height": 800, "fullscreen": false }
+    ],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi", "nsis"],
+    "icon": ["icons/icon.ico"]
+  }
+}

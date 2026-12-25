@@ -1,8 +1,8 @@
 import uuid
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Date, ForeignKey, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, UUIDAuditMixin
@@ -111,3 +111,38 @@ class StockBalance(UUIDAuditMixin, Base):
     product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"), index=True)
     quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3), default=0)
     __table_args__ = (UniqueConstraint("tenant_id", "branch_id", "product_id"),)
+
+
+class StockTake(UUIDAuditMixin, Base):
+    """A guided stock-taking event (annual, quarterly, or ad-hoc).
+
+    Creating a take snapshots the expected shelf quantity per product so
+    counters work from a frozen list even over a multi-hour (or multi-day)
+    count; partial saves are server-side so a power cut never loses entered
+    figures. Blind mode hides expected quantities from counters until the
+    review stage. Finalizing hands the counted lines to the ordinary count
+    posting engine, which depletes shortages FEFO and journals the variance.
+    """
+
+    __tablename__ = "stock_takes"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    mode: Mapped[str] = mapped_column(String(10), default="open")  # blind | open
+    status: Mapped[str] = mapped_column(String(20), default="counting", index=True)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    posted_count_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("stock_counts.id"), nullable=True, index=True)
+    notes: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+
+class StockTakeLine(UUIDAuditMixin, Base):
+    __tablename__ = "stock_take_lines"
+    stock_take_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("stock_takes.id"), index=True)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"), index=True)
+    expected_snapshot: Mapped[Decimal] = mapped_column(Numeric(14, 3))
+    counted_quantity: Mapped[Decimal | None] = mapped_column(Numeric(14, 3), nullable=True)
+    counted_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    counted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    skipped: Mapped[bool] = mapped_column(Boolean, default=False)
+    notes: Mapped[str | None] = mapped_column(String(240), nullable=True)

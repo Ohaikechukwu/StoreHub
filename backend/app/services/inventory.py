@@ -1,5 +1,5 @@
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -796,3 +796,249 @@ async def reset_stock_to_zero(db: AsyncSession, tenant_id: uuid.UUID, payload: d
     }, device_id, before={"stock": before_snapshot})
     return {"stock_reset_id": str(reset.id), "products_affected": len(before_snapshot),
             "total_value": str(total_value), "journal_entry_id": journal_id}
+
+
+# ------------------------------------------------------------------ stock takes
+async def create_stock_take(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
+                            user_id: uuid.UUID | None, device_id: str) -> dict[str, Any]:
+    """Open a counting event: snapshot every active product's shelf quantity.
+
+    The snapshot is frozen at creation so counters see a stable list; final
+    variances are still computed against the live shelf at posting time by
+    the ordinary count engine, so sales during a long count are respected.
+    """
+    from app.models.inventory import StockBalance, StockTake, StockTakeLine
+    branch_id = uuid.UUID(str(payload["branch_id"]))
+    branch = await db.scalar(select(Branch).where(
+        Branch.id == branch_id, Branch.tenant_id == tenant_id))
+    if not branch or not branch.active:
+        raise ValueError("branch is not available in this company")
+    mode = payload.get("mode") or "open"
+    if mode not in {"blind", "open"}:
+        raise ValueError("mode must be blind or open")
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise ValueError("give the stock take a name, e.g. 'Annual count 2026'")
+    open_takes = (await db.scalars(select(StockTake).where(
+        StockTake.tenant_id == tenant_id, StockTake.branch_id == branch_id,
+        StockTake.status == "counting"))).all()
+    if open_takes:
+        raise ValueError(f"'{open_takes[0].name}' is still counting at this branch; "
+                         "post or cancel it before starting another")
+    products = (await db.scalars(select(Product).where(
+        Product.tenant_id == tenant_id, Product.active.is_(True)).order_by(
+        Product.name))).all()
+    if not products:
+        raise ValueError("the catalogue is empty; there is nothing to count")
+    balances = {balance.product_id: Decimal(balance.quantity) for balance in
+                (await db.scalars(select(StockBalance).where(
+                    StockBalance.tenant_id == tenant_id,
+                    StockBalance.branch_id == branch_id))).all()}
+    take_id = uuid.uuid4()
+    take = StockTake(id=take_id, tenant_id=tenant_id, branch_id=branch_id, name=name,
+                     mode=mode, status="counting", created_by_user_id=user_id,
+                     notes=(payload.get("notes") or "").strip() or None)
+    db.add(take)
+    for product in products:
+        db.add(StockTakeLine(
+            stock_take_id=take_id, product_id=product.id,
+            expected_snapshot=balances.get(product.id, Decimal(0))))
+    await db.flush()
+    await audit(db, tenant_id, "stock_take.started", "stock_take", str(take_id), {
+        "name": name, "branch": branch.name, "mode": mode,
+        "product_count": len(products),
+    }, device_id)
+    return {"stock_take_id": str(take_id), "name": name,
+            "line_count": len(products), "status": "counting"}
+
+
+def _take_line_payload(line, product, include_expected: bool) -> dict[str, Any]:
+    payload: dict[str, Any] = {"id": str(line.id), "product_id": str(line.product_id),
+                               "name": product.name, "sku": product.sku, "unit": product.unit,
+                               "counted_quantity": str(line.counted_quantity) if line.counted_quantity is not None else None,
+                               "skipped": line.skipped, "notes": line.notes,
+                               "counted_at": line.counted_at.isoformat() if line.counted_at else None}
+    if include_expected:
+        payload["expected_snapshot"] = str(line.expected_snapshot)
+    return payload
+
+
+async def stock_take_details(db: AsyncSession, tenant_id: uuid.UUID, take_id: uuid.UUID,
+                             reveal_expected: bool) -> dict[str, Any]:
+    from app.models.inventory import StockTake, StockTakeLine
+    take = await db.scalar(select(StockTake).where(
+        StockTake.id == take_id, StockTake.tenant_id == tenant_id))
+    if not take:
+        raise ValueError("stock take not found")
+    # Blind discipline: expected quantities stay hidden while counting, no
+    # matter who asks. They open up in review (finalizing) or for open takes.
+    include_expected = take.mode == "open" or take.status in {"posted", "cancelled"}
+    lines = (await db.scalars(select(StockTakeLine).where(
+        StockTakeLine.stock_take_id == take.id).order_by(
+        StockTakeLine.created_at, StockTakeLine.id))).all()
+    products = {product.id: product for product in (await db.scalars(select(Product).where(
+        Product.tenant_id == tenant_id,
+        Product.id.in_([line.product_id for line in lines] or [uuid.uuid4()])))).all()}
+    counted = sum(1 for line in lines if line.counted_quantity is not None or line.skipped)
+    return {"id": str(take.id), "name": take.name, "branch_id": str(take.branch_id),
+            "mode": take.mode, "status": take.status, "notes": take.notes,
+            "created_at": take.created_at.isoformat() if take.created_at else None,
+            "posted_count_id": str(take.posted_count_id) if take.posted_count_id else None,
+            "progress": {"counted": counted, "total": len(lines)},
+            "reveal_expected": include_expected or reveal_expected,
+            "lines": [_take_line_payload(line, products[line.product_id],
+                                         include_expected or reveal_expected)
+                      for line in lines if line.product_id in products]}
+
+
+async def save_stock_take_lines(db: AsyncSession, tenant_id: uuid.UUID, take_id: uuid.UUID,
+                                entries: list[dict[str, Any]], user_id: uuid.UUID | None,
+                                device_id: str) -> dict[str, int]:
+    """Save counted values for one or many lines; safe to call repeatedly.
+
+    Counters submit figures line by line (a scan, a shelf) or in batches; the
+    take stays in `counting` until someone with posting rights finalizes it.
+    """
+    from app.models.inventory import StockTake, StockTakeLine
+    take = await db.scalar(select(StockTake).where(
+        StockTake.id == take_id, StockTake.tenant_id == tenant_id).with_for_update())
+    if not take:
+        raise ValueError("stock take not found")
+    if take.status != "counting":
+        raise ValueError(f"this stock take is {take.status}; counted values can only change while counting")
+    if not entries:
+        raise ValueError("no counted values were supplied")
+    lines = {line.id: line for line in (await db.scalars(select(StockTakeLine).where(
+        StockTakeLine.stock_take_id == take.id,
+        StockTakeLine.id.in_([uuid.UUID(str(entry["line_id"])) for entry in entries]))))}
+
+    saved = 0
+    for entry in entries:
+        line = lines.get(uuid.UUID(str(entry["line_id"])))
+        if not line:
+            raise ValueError("one of the counted lines does not belong to this stock take")
+        if entry.get("skipped") is True:
+            line.skipped = True
+            line.counted_quantity = None
+            line.counted_by_user_id = user_id
+            line.counted_at = datetime.now(timezone.utc)
+            saved += 1
+            continue
+        counted = Decimal(str(entry.get("counted_quantity")))
+        if counted < 0:
+            raise ValueError("counted quantity cannot be negative")
+        line.counted_quantity = counted
+        line.skipped = False
+        line.counted_by_user_id = user_id
+        line.counted_at = datetime.now(timezone.utc)
+        if entry.get("notes") is not None:
+            line.notes = (str(entry["notes"]) or "").strip()[:240] or None
+        saved += 1
+    await audit(db, tenant_id, "stock_take.lines_saved", "stock_take", str(take.id), {
+        "saved": saved,
+    }, device_id)
+    return {"saved": saved}
+
+
+async def finalize_stock_take(db: AsyncSession, tenant_id: uuid.UUID, take_id: uuid.UUID,
+                              user_id: uuid.UUID | None, device_id: str) -> dict[str, Any]:
+    """Post the take through the ordinary count engine and close the event.
+
+    Expected quantities are re-read at posting (the live shelf), so sales
+    that happened during a long count never distort variances; the snapshot
+    remains on each line for audit. Lines with no count are recorded as the
+    snapshot value only if marked skipped, otherwise finalize refuses so an
+    unfinished count is never posted by accident.
+    """
+    from app.models.inventory import StockTake, StockTakeLine
+    take = await db.scalar(select(StockTake).where(
+        StockTake.id == take_id, StockTake.tenant_id == tenant_id).with_for_update())
+    if not take:
+        raise ValueError("stock take not found")
+    if take.status != "counting":
+        raise ValueError(f"this stock take is already {take.status}")
+    lines = (await db.scalars(select(StockTakeLine).where(
+        StockTakeLine.stock_take_id == take.id).order_by(StockTakeLine.created_at))).all()
+    uncounted = [line for line in lines if line.counted_quantity is None and not line.skipped]
+    if uncounted:
+        raise ValueError(f"{len(uncounted)} product(s) have not been counted yet; "
+                         "count them or mark them skipped before posting")
+    counted_lines = [{"product_id": str(line.product_id),
+                      "counted_quantity": str(line.counted_quantity if line.counted_quantity is not None
+                                              else line.expected_snapshot)}
+                     for line in lines]
+    result = await post_stock_count(db, tenant_id, {
+        "branch_id": str(take.branch_id),
+        "notes": f"Stock take: {take.name}",
+        "lines": counted_lines,
+    }, device_id)
+    take.status = "posted"
+    take.posted_count_id = uuid.UUID(result["stock_count_id"])
+    await audit(db, tenant_id, "stock_take.posted", "stock_take", str(take.id), {
+        "name": take.name, "line_count": len(counted_lines),
+        "count_id": result["stock_count_id"],
+        "variance_cost": result.get("variance_cost"),
+    }, device_id)
+    return {"stock_take_id": str(take.id), "status": "posted", "count": result}
+
+
+async def cancel_stock_take(db: AsyncSession, tenant_id: uuid.UUID, take_id: uuid.UUID,
+                            user_id: uuid.UUID | None, device_id: str) -> dict[str, Any]:
+    from app.models.inventory import StockTake
+    take = await db.scalar(select(StockTake).where(
+        StockTake.id == take_id, StockTake.tenant_id == tenant_id).with_for_update())
+    if not take:
+        raise ValueError("stock take not found")
+    if take.status != "counting":
+        raise ValueError(f"only a counting stock take can be cancelled (this one is {take.status})")
+    take.status = "cancelled"
+    await audit(db, tenant_id, "stock_take.cancelled", "stock_take", str(take.id), {
+        "name": take.name,
+    }, device_id)
+    return {"stock_take_id": str(take.id), "status": "cancelled"}
+
+
+async def list_stock_takes(db: AsyncSession, tenant_id: uuid.UUID,
+                           status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    from app.models.inventory import StockTake, StockTakeLine
+    from sqlalchemy import func
+    filters = [StockTake.tenant_id == tenant_id]
+    if status:
+        filters.append(StockTake.status == status)
+    rows = (await db.execute(
+        select(StockTake, func.count(StockTakeLine.id))
+        .outerjoin(StockTakeLine, StockTakeLine.stock_take_id == StockTake.id)
+        .where(*filters).group_by(StockTake.id)
+        .order_by(StockTake.created_at.desc()).limit(min(limit, 200)))).all()
+    return [{"id": str(take.id), "name": take.name, "branch_id": str(take.branch_id),
+             "mode": take.mode, "status": take.status, "line_count": int(count or 0),
+             "notes": take.notes,
+             "created_at": take.created_at.isoformat() if take.created_at else None}
+            for take, count in rows]
+
+
+async def export_stock_take(db: AsyncSession, tenant_id: uuid.UUID, take_id: uuid.UUID,
+                            include_expected: bool) -> dict[str, Any]:
+    """Printable/importable sheet rows for clipboard counting or offline entry."""
+    from app.models.inventory import StockTake, StockTakeLine
+    take = await db.scalar(select(StockTake).where(
+        StockTake.id == take_id, StockTake.tenant_id == tenant_id))
+    if not take:
+        raise ValueError("stock take not found")
+    lines = (await db.scalars(select(StockTakeLine).where(
+        StockTakeLine.stock_take_id == take.id).order_by(StockTakeLine.created_at))).all()
+    products = {product.id: product for product in (await db.scalars(select(Product).where(
+        Product.tenant_id == tenant_id,
+        Product.id.in_([line.product_id for line in lines] or [uuid.uuid4()])))).all()}
+    rows = []
+    for line in lines:
+        product = products.get(line.product_id)
+        if not product:
+            continue
+        row = {"sku": product.sku, "name": product.name, "unit": product.unit}
+        if include_expected:
+            row["expected"] = str(line.expected_snapshot)
+        row["counted"] = str(line.counted_quantity) if line.counted_quantity is not None else ""
+        rows.append(row)
+    return {"name": take.name, "mode": take.mode, "status": take.status, "rows": rows}
+
