@@ -839,6 +839,7 @@ async def create_stock_take(db: AsyncSession, tenant_id: uuid.UUID, payload: dic
                      mode=mode, status="counting", created_by_user_id=user_id,
                      notes=(payload.get("notes") or "").strip() or None)
     db.add(take)
+    await db.flush()
     for product in products:
         db.add(StockTakeLine(
             stock_take_id=take_id, product_id=product.id,
@@ -876,9 +877,10 @@ async def stock_take_details(db: AsyncSession, tenant_id: uuid.UUID, take_id: uu
     lines = (await db.scalars(select(StockTakeLine).where(
         StockTakeLine.stock_take_id == take.id).order_by(
         StockTakeLine.created_at, StockTakeLine.id))).all()
+    # Take lines can exceed asyncpg's 32767 bind-parameter limit, so resolve
+    # products tenant-wide instead of an IN over every line's product id.
     products = {product.id: product for product in (await db.scalars(select(Product).where(
-        Product.tenant_id == tenant_id,
-        Product.id.in_([line.product_id for line in lines] or [uuid.uuid4()])))).all()}
+        Product.tenant_id == tenant_id, Product.active.is_(True)))).all()}
     counted = sum(1 for line in lines if line.counted_quantity is not None or line.skipped)
     return {"id": str(take.id), "name": take.name, "branch_id": str(take.branch_id),
             "mode": take.mode, "status": take.status, "notes": take.notes,

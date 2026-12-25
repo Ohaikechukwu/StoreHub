@@ -40,7 +40,7 @@ services:
       STORE_APP_VERSION: ${STORE_APP_VERSION:-0.1.0}
     command: ["sh", "-c", "python -m app.db.bootstrap && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     ports:
-      - "${STORE_API_BIND:-127.0.0.1}:8000:8000"
+      - "${STORE_API_BIND:-127.0.0.1}:${STORE_API_HOST_PORT:-8000}:8000"
     volumes:
       - ./state:/var/lib/superstore/updates
     depends_on:
@@ -62,7 +62,7 @@ services:
         EDGE_API_UPSTREAM: http://api:8000
     restart: unless-stopped
     ports:
-      - "${STORE_WEB_BIND:-127.0.0.1}:3000:3000"
+      - "${STORE_WEB_BIND:-127.0.0.1}:${STORE_WEB_HOST_PORT:-3000}:3000"
     depends_on:
       api:
         condition: service_healthy

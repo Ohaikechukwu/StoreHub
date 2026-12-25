@@ -37,12 +37,26 @@ def configured() -> bool:
 
 def require_secure_transport() -> None:
     """The node secret and all replicated business data cross the public
-    internet to reach the cloud; plaintext HTTP is never acceptable."""
+    internet to reach the cloud; plaintext HTTP is never acceptable there.
+
+    A loopback or private (RFC1918) cloud address outside production is
+    permitted — LAN pilots and hub-to-cloud-over-VPN setups — because such
+    traffic never crosses an untrusted network."""
     target = urlsplit(settings.edge_cloud_url)
-    if target.scheme != "https":
-        raise RuntimeError(
-            "EDGE_CLOUD_URL must use https — the store node sends its enrollment "
-            "secret and customer data over this connection")
+    if target.scheme == "https":
+        return
+    import ipaddress
+    host = target.hostname or ""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    private_target = host == "localhost" or (address is not None and (address.is_private or address.is_loopback))
+    if private_target and settings.environment != "production":
+        return
+    raise RuntimeError(
+        "EDGE_CLOUD_URL must use https — the store node sends its enrollment "
+        "secret and customer data over this connection")
 
 
 def staged_release_path() -> Path:

@@ -1,7 +1,7 @@
 """Apply the cloud's safe operational reference snapshot to a store-local node."""
 
 import uuid
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.authorization import create_default_roles
 from app.models.catalog import Product
+from app.models.licensing import TenantModuleLicense
 from app.models.inventory import ProductBatch, StockBalance
 from app.models.organization import Branch, Tenant, TenantSettings
 from app.models.purchasing import Supplier
@@ -28,10 +29,15 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
     if existing:
         return
     tenant = Tenant(id=tenant_id, name=tenant_data["name"], slug=tenant_data["slug"],
+                    public_id=uuid.UUID(tenant_data["public_id"]),
                     currency=tenant_data["currency"], active=tenant_data["active"],
                     licensed_modules=tenant_data.get("licensed_modules") or [],
                     cash_point_limit=tenant_data.get("cash_point_limit", 0))
     db.add(tenant)
+    # PostgreSQL enforces foreign keys at insert time and the unit of work
+    # does not order unrelated mappers, so each FK boundary is flushed
+    # explicitly: tenant first, then everything that references it.
+    await db.flush()
     settings_data = snapshot.get("settings") or {}
     db.add(TenantSettings(tenant_id=tenant_id, brand_name=settings_data.get("brand_name") or tenant.name,
                           primary_color=settings_data.get("primary_color", "#2563eb"),
@@ -39,11 +45,17 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
                           timezone=settings_data.get("timezone", "Africa/Lagos"),
                           enabled_modules=settings_data.get("enabled_modules") or [],
                           feature_flags=settings_data.get("feature_flags") or {}))
+    for item in snapshot.get("module_licenses", []):
+        expires_at = item.get("expires_at")
+        db.add(TenantModuleLicense(tenant_id=tenant_id, module=item["module"],
+                                   active=item.get("active", True),
+                                   expires_at=datetime.fromisoformat(expires_at) if expires_at else None))
     for item in snapshot.get("branches", []):
         db.add(Branch(id=uuid.UUID(item["id"]), tenant_id=tenant_id, name=item["name"],
                       code=item["code"], active=item["active"]))
     await db.flush()
     roles = await create_default_roles(db, tenant_id)
+    await db.flush()
     for item in snapshot.get("users", []):
         user_id = uuid.UUID(item["id"])
         db.add(User(id=user_id, email=item["email"], full_name=item["full_name"],
@@ -51,6 +63,9 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
                     password_must_change=item.get("password_must_change", False),
                     # MFA secrets are intentionally not copied to a store node.
                     mfa_enabled=False, active=item["active"]))
+    await db.flush()
+    for item in snapshot.get("users", []):
+        user_id = uuid.UUID(item["id"])
         role_name = item["role"]
         db.add(TenantMembership(tenant_id=tenant_id, user_id=user_id, role=role_name,
                                 role_id=roles.get(role_name).id if role_name in roles else None,
@@ -63,6 +78,7 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
                        unit=item.get("unit", "unit"), selling_price=Decimal(item["selling_price"]),
                        cost_price=Decimal(item["cost_price"]), reorder_level=item.get("reorder_level", 0),
                        active=item.get("active", True), pos_enabled=item.get("pos_enabled", False)))
+    await db.flush()
     for item in snapshot.get("suppliers", []):
         db.add(Supplier(id=uuid.UUID(item["id"]), tenant_id=tenant_id, name=item["name"], code=item["code"],
                         contact_name=item.get("contact_name"), phone=item.get("phone"), email=item.get("email"),
@@ -96,6 +112,7 @@ async def refresh_reference_data(db: AsyncSession, snapshot: dict[str, Any]) -> 
         return
     tenant.name = tenant_data["name"]
     tenant.slug = tenant_data["slug"]
+    tenant.public_id = uuid.UUID(tenant_data["public_id"])
     tenant.currency = tenant_data["currency"]
     tenant.active = tenant_data["active"]
     tenant.licensed_modules = tenant_data.get("licensed_modules") or []
@@ -112,6 +129,15 @@ async def refresh_reference_data(db: AsyncSession, snapshot: dict[str, Any]) -> 
     tenant_settings.timezone = settings_data.get("timezone", "Africa/Lagos")
     tenant_settings.enabled_modules = settings_data.get("enabled_modules") or []
     tenant_settings.feature_flags = settings_data.get("feature_flags") or {}
+    for item in snapshot.get("module_licenses", []):
+        row = await db.scalar(select(TenantModuleLicense).where(
+            TenantModuleLicense.tenant_id == tenant_id,
+            TenantModuleLicense.module == item["module"]))
+        if not row:
+            expires_at = item.get("expires_at")
+            db.add(TenantModuleLicense(tenant_id=tenant_id, module=item["module"],
+                                       active=item.get("active", True),
+                                       expires_at=datetime.fromisoformat(expires_at) if expires_at else None))
 
     for item in snapshot.get("branches", []):
         branch = await db.get(Branch, uuid.UUID(item["id"]))

@@ -289,9 +289,11 @@ async def start_stock_take(data: dict, actor: CurrentActor = Depends(current_act
     """Open a guided counting event with a frozen expected-quantity snapshot."""
     await authorize(db, actor, "inventory.adjust", resource={"branch_id": str(data.get("branch_id"))})
     try:
-        return await create_stock_take(db, actor.tenant_id, data, actor.user_id, str(actor.user_id))
+        result = await create_stock_take(db, actor.tenant_id, data, actor.user_id, str(actor.user_id))
     except ValueError as caught:
         raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
 
 
 @router.get("/stock-takes")
@@ -338,6 +340,17 @@ async def finalize_take(take_id: uuid.UUID, actor: CurrentActor = Depends(curren
                                            actor.user_id, str(actor.user_id))
     except ValueError as caught:
         raise HTTPException(400, str(caught)) from caught
+    detail = await stock_take_details(db, actor.tenant_id, take_id, reveal_expected=True)
+    # On a store node the variance adjustments must reach the cloud: enqueue
+    # the count as an ordinary inventory.count command in the local outbox.
+    await enqueue_local_command(db, actor.tenant_id, "inventory.count", actor.user_id,
+                                [detail["branch_id"]],
+                                {"branch_id": detail["branch_id"],
+                                 "notes": f"Stock take: {detail['name']}",
+                                 "lines": [{"product_id": line["product_id"],
+                                            "counted_quantity": line["counted_quantity"]}
+                                           for line in detail["lines"]
+                                           if line["counted_quantity"] is not None]})
     await db.commit()
     return result
 

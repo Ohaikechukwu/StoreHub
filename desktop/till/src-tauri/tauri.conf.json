@@ -2,7 +2,9 @@
   "productName": "StoreHub Till",
   "version": "0.1.0",
   "identifier": "com.storehub.till",
-  "build": {},
+  "build": {
+    "frontendDist": "../ui"
+  },
   "app": {
     "windows": [
       { "title": "StoreHub Till", "width": 1280, "height": 800, "fullscreen": false }

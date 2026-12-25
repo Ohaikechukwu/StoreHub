@@ -61,6 +61,15 @@ def normalize_licensed_modules(modules: list[str]) -> list[str]:
     return normalized
 
 
+def filter_licensed_modules(modules: list[str]) -> list[str]:
+    """Drop module names this build no longer knows (e.g. removed modules).
+
+    Tenant rows written before a module removal keep the stale names forever;
+    reading entitlements must tolerate them, never lock the tenant out.
+    """
+    return sorted({module.strip().lower() for module in modules if module.strip().lower() in LICENSED_MODULES})
+
+
 async def get_licensed_modules(db: AsyncSession, tenant_id: uuid.UUID) -> list[str]:
     now = datetime.now(timezone.utc)
     records = (await db.scalars(select(TenantModuleLicense).where(
@@ -75,14 +84,16 @@ async def get_licensed_modules(db: AsyncSession, tenant_id: uuid.UUID) -> list[s
 
     rows = [record for record in records if record.active and _not_expired(record.expires_at)]
     if rows:
+        # License rows written before a module removal keep the stale names;
+        # tolerate them instead of locking the tenant out entirely.
         return sorted(_with_inventory_workspace_pair(
-            set(normalize_licensed_modules([row.module for row in rows]))))
+            set(filter_licensed_modules([row.module for row in rows]))))
     # Only pre-annual-license tenants have no entitlement records. Once a
     # record exists, an expired or revoked entitlement must stay unavailable.
     if records:
         return []
     tenant = await db.get(Tenant, tenant_id)
-    return normalize_licensed_modules(tenant.licensed_modules or []) if tenant else []
+    return filter_licensed_modules(tenant.licensed_modules or []) if tenant else []
 
 
 def membership_modules(tenant_modules: list[str], membership: TenantMembership | None,

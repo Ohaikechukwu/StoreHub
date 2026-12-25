@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.licensing import filter_licensed_modules
 from app.core.config import settings
 from app.core.authorization import authorize
 from app.core.security import CurrentActor, current_actor, require_platform_super_admin
@@ -33,6 +34,7 @@ from app.models.edge import (
     StoreNodeRelease,
 )
 from app.models.inventory import ProductBatch, StockBalance
+from app.models.licensing import TenantModuleLicense
 from app.models.organization import Branch, Tenant, TenantSettings
 from app.models.purchasing import Supplier
 from app.models.sales import CashPoint
@@ -468,9 +470,14 @@ async def bootstrap_store_node(node: Annotated[StoreNode, Depends(current_store_
     return {
         "schema_version": 1,
         "tenant": {"id": str(tenant.id), "name": tenant.name, "slug": tenant.slug,
+                   "public_id": str(tenant.public_id),
                    "currency": tenant.currency, "active": tenant.active,
-                   "licensed_modules": tenant.licensed_modules or [],
+                   "licensed_modules": filter_licensed_modules(tenant.licensed_modules or []),
                    "cash_point_limit": tenant.cash_point_limit},
+        "module_licenses": [{"module": row.module, "active": row.active,
+                             "expires_at": row.expires_at.isoformat() if row.expires_at else None}
+                            for row in (await db.scalars(select(TenantModuleLicense).where(
+                                TenantModuleLicense.tenant_id == tenant.id)))],
         "settings": {"brand_name": settings.brand_name, "primary_color": settings.primary_color,
                      "secondary_color": settings.secondary_color, "timezone": settings.timezone,
                      "enabled_modules": settings.enabled_modules or [],
