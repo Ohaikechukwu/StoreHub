@@ -27,6 +27,7 @@ from app.models.edge import LocalReplicationOutbox, LocalReplicationState
 from app.models.organization import Tenant
 from app.services.store_bootstrap import apply_bootstrap, refresh_reference_data
 
+MAX_SEND_ATTEMPTS = 12
 logger = logging.getLogger(__name__)
 
 
@@ -120,6 +121,14 @@ async def pending_metrics() -> tuple[int, int | None]:
             oldest = oldest.replace(tzinfo=timezone.utc)
         age = int((datetime.now(timezone.utc) - oldest).total_seconds()) if oldest else None
         return int(count or 0), age
+
+
+async def failed_metrics() -> int:
+    """Dead-lettered commands the shop manager must review on the node."""
+    async with SessionLocal() as db:
+        failed = await db.scalar(select(func.count(LocalReplicationOutbox.id)).where(
+            LocalReplicationOutbox.status == "failed"))
+        return int(failed or 0)
 
 
 async def backup_candidate() -> tuple[str, int] | None:
@@ -259,6 +268,11 @@ async def mark_exchange_result(message_id: str, result: dict) -> None:
             record.acknowledged_at = datetime.now(timezone.utc)
         elif status == "conflict":
             record.status, record.last_error = "conflict", str(result.get("error") or "cloud rejected command")
+        elif record.attempts >= MAX_SEND_ATTEMPTS:
+            # Dead-letter a poison command so it cannot block the queue
+            # head forever. The shop manager can requeue it from the local
+            # sync tools once the cause is fixed (fixed schema, permissions).
+            record.status, record.last_error = "failed", str(result.get("error") or "unexpected sync result")
         else:
             record.status, record.last_error = "retrying", str(result.get("error") or "unexpected sync result")
         await db.commit()
@@ -370,6 +384,7 @@ async def run_once() -> None:
         "app_version": settings.store_app_version, "database_ready": healthy,
         "bootstrap_complete": await bootstrap_complete(),
         "disk_free_bytes": disk.free, "pending_outbox_count": pending_count,
+        "failed_outbox_count": await failed_metrics(),
         "oldest_pending_seconds": oldest_pending_seconds,
     }
     await asyncio.to_thread(post_json, "/api/v1/edge/heartbeat", report)

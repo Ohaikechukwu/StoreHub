@@ -30,6 +30,7 @@ class EdgeHealthReport(BaseModel):
     bootstrap_complete: bool = False
     disk_free_bytes: int = Field(ge=0)
     pending_outbox_count: int = Field(ge=0)
+    failed_outbox_count: int = Field(default=0, ge=0)
     oldest_pending_seconds: int | None = Field(default=None, ge=0)
 
 

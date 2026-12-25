@@ -107,6 +107,42 @@ async def retry_command(command_id: str, actor: CurrentActor = Depends(current_a
                              result=result, error=error)
 
 
+@router.get("/local/failed")
+async def list_failed_local_commands(actor: CurrentActor = Depends(current_actor),
+                                     db: AsyncSession = Depends(get_db)):
+    """Store-node tool: dead-lettered local commands blocking nothing but
+    awaiting a fix — review, repair the cause, then requeue."""
+    await authorize(db, actor, "sync.commands.read")
+    from app.models.edge import LocalReplicationOutbox
+    rows = (await db.scalars(select(LocalReplicationOutbox).where(
+        LocalReplicationOutbox.tenant_id == actor.tenant_id,
+        LocalReplicationOutbox.status == "failed").order_by(
+        LocalReplicationOutbox.created_at.desc()).limit(200))).all()
+    return [{"message_id": row.message_id, "command_type": row.command_type,
+             "attempts": row.attempts, "last_error": row.last_error,
+             "created_at": row.created_at.isoformat() if row.created_at else None}
+            for row in rows]
+
+
+@router.post("/local/failed/{message_id}/requeue")
+async def requeue_failed_local_command(message_id: str, actor: CurrentActor = Depends(current_actor),
+                                       db: AsyncSession = Depends(get_db)):
+    """Return a dead-lettered command to the retry queue after fixing its cause."""
+    await authorize(db, actor, "sync.conflicts.resolve")
+    from app.models.edge import LocalReplicationOutbox
+    record = await db.scalar(select(LocalReplicationOutbox).where(
+        LocalReplicationOutbox.tenant_id == actor.tenant_id,
+        LocalReplicationOutbox.message_id == message_id).with_for_update())
+    if not record:
+        raise HTTPException(404, "no dead-lettered command with that id")
+    if record.status != "failed":
+        raise HTTPException(409, f"command is {record.status}, not failed")
+    record.status = "pending"
+    record.attempts = 0
+    await db.commit()
+    return {"message_id": record.message_id, "status": record.status}
+
+
 @router.get("/commands")
 async def list_commands(actor: CurrentActor = Depends(current_actor),
                         db: AsyncSession = Depends(get_db), status: str | None = Query(default=None)):

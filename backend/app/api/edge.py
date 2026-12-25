@@ -19,7 +19,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.security import CurrentActor, require_platform_super_admin
+from app.core.authorization import authorize
+from app.core.security import CurrentActor, current_actor, require_platform_super_admin
 from app.db.session import get_db
 from app.models.catalog import Product
 from app.models.edge import (
@@ -187,6 +188,79 @@ async def enroll_store_node(data: StoreNodeCreate,
     }, str(actor.user_id))
     await db.commit()
     return {**node_response(node), "node_secret": secret}
+
+
+@router.get("/tenant/overview")
+async def tenant_stores_overview(actor: CurrentActor = Depends(current_actor),
+                                 db: AsyncSession = Depends(get_db)):
+    """One owner-abroad page: per-branch today's numbers + per-node sync health."""
+    from app.core.authorization import authorize
+    from app.models.organization import Branch
+    from app.models.sales import CashSession, Sale
+    await authorize(db, actor, "reports.read")
+    stale_after = 24 * 3600
+    now = datetime.now(timezone.utc)
+    nodes = (await db.scalars(select(StoreNode).where(
+        StoreNode.tenant_id == actor.tenant_id).order_by(StoreNode.name))).all()
+    node_payload = []
+    for node in nodes:
+        health = node.health or {}
+        last_seen = node.last_seen_at
+        seen_seconds = int((now - last_seen).total_seconds()) if last_seen else None
+        if last_seen is None:
+            sync_status = "never_connected"
+        elif seen_seconds > stale_after:
+            sync_status = "offline"
+        elif int(health.get("pending_outbox_count") or 0) > 0 or int(health.get("failed_outbox_count") or 0) > 0:
+            sync_status = "syncing"
+        else:
+            sync_status = "healthy"
+        node_payload.append({
+            "id": str(node.id), "name": node.name,
+            "branch_ids": node.branch_ids or [],
+            "active": node.active, "app_version": node.app_version,
+            "sync_status": sync_status,
+            "last_seen_seconds_ago": seen_seconds,
+            "last_seen_at": last_seen.isoformat() if last_seen else None,
+            "last_sync_at": node.last_sync_at.isoformat() if node.last_sync_at else None,
+            "last_backup_at": node.last_backup_at.isoformat() if node.last_backup_at else None,
+            "pending_commands": int(health.get("pending_outbox_count") or 0),
+            "failed_commands": int(health.get("failed_outbox_count") or 0),
+            "oldest_pending_seconds": health.get("oldest_pending_seconds"),
+            "database_ready": health.get("database_ready"),
+            "bootstrap_complete": health.get("bootstrap_complete", False),
+        })
+    # Today's synced trading picture per branch, in the tenant's timezone.
+    from app.services.dashboard import tenant_reporting_context
+    from app.services.reports import _bounds
+    from sqlalchemy import func
+    _, zone = await tenant_reporting_context(db, actor.tenant_id)
+    lower, upper = _bounds(now.date(), now.date(), zone)
+    sale_filters = [Sale.tenant_id == actor.tenant_id, Sale.status.notin_(["voided"]),
+                    Sale.created_at >= lower, Sale.created_at <= upper]
+    rows = (await db.execute(
+        select(Sale.branch_id,
+               func.count(Sale.id),
+               func.coalesce(func.sum(Sale.total), 0),
+               func.coalesce(func.sum(Sale.discount + Sale.promotion_discount), 0))
+        .where(*sale_filters).group_by(Sale.branch_id))).all()
+    session_rows = (await db.execute(
+        select(CashSession.branch_id, func.count(CashSession.id)).where(
+            CashSession.tenant_id == actor.tenant_id, CashSession.status == "open")
+        .group_by(CashSession.branch_id))).all()
+    open_by_branch = {branch_id: int(count) for branch_id, count in session_rows}
+    branches = (await db.scalars(select(Branch).where(
+        Branch.tenant_id == actor.tenant_id, Branch.active.is_(True)).order_by(
+        Branch.name))).all()
+    sales_by_branch = {branch_id: (int(count), str(total), str(discount)) for branch_id, count, total, discount in rows}
+    return {
+        "date": now.date().isoformat(),
+        "branches": [{"id": str(branch.id), "name": branch.name,
+                      "net_sales": sales_by_branch.get(branch.id, (0, "0", "0"))[1],
+                      "sale_count": sales_by_branch.get(branch.id, (0, "0", "0"))[0],
+                      "open_terminals": open_by_branch.get(branch.id, 0)} for branch in branches],
+        "nodes": node_payload,
+    }
 
 
 @router.get("/nodes")
