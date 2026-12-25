@@ -20,6 +20,7 @@ from app.models.organization import Branch, Tenant
 from app.models.purchasing import PurchaseOrder, PurchaseOrderLine, Supplier
 from app.services.inventory import adjust_stock
 from app.services.purchasing import (STOCK_UPLOAD_SUPPLIER_CODE, approve_purchase_order,
+                                     submit_purchase_order,
                                      cancel_purchase_order, create_stock_upload_order,
                                      receive_purchase_order)
 from app.services.reports import purchasing_report
@@ -116,6 +117,7 @@ async def test_receiving_the_upload_order_activates_stock_and_prices():
                        "selling_price": "7800"}],
         }, uuid.uuid4(), "test-device", can_create_products=True)
         order = await db.get(PurchaseOrder, uuid.UUID(result["purchase_order_id"]))
+        await submit_purchase_order(db, tenant.id, order.id, None, "test-device")
         await approve_purchase_order(db, tenant.id, order.id, "test-device")
         line = (await db.scalars(select(PurchaseOrderLine).where(
             PurchaseOrderLine.purchase_order_id == order.id))).one()

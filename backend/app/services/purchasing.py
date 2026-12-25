@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -11,6 +12,7 @@ from app.models.accounting import JournalEntry, JournalLine, Payable
 from app.models.catalog import Product, ProductPriceHistory
 from app.models.inventory import ProductBatch, StockBalance, StockMovement
 from app.models.organization import Branch
+from app.models.user import User
 from app.models.purchasing import PurchaseOrder, PurchaseOrderLine, Supplier
 from app.services import product_category as category_register
 from app.services.accounting import account
@@ -51,7 +53,7 @@ async def assert_supplier_invoice_reference_available(db: AsyncSession, tenant_i
 
 
 async def create_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, payload: dict[str, Any],
-                                device_id: str):
+                                device_id: str, user_id: uuid.UUID | None = None):
     requested_order_id = payload.get("purchase_order_id")
     if requested_order_id:
         existing_order = await db.get(PurchaseOrder, uuid.UUID(str(requested_order_id)))
@@ -84,6 +86,7 @@ async def create_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, payload:
         "supplier_invoice_total": money(payload["supplier_invoice_total"])
         if payload.get("supplier_invoice_total") is not None else None,
         "notes": payload.get("notes"), "subtotal": 0,
+        "created_by_user_id": user_id,
     }
     if requested_order_id:
         order_kwargs["id"] = uuid.UUID(str(requested_order_id))
@@ -712,21 +715,111 @@ async def rollback_unreceived_purchase_order(db: AsyncSession, tenant_id: uuid.U
     return {"purchase_order_id": str(order.id), "status": order.status}
 
 
-async def approve_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID,
-                                 device_id: str):
+async def submit_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID,
+                                user_id: uuid.UUID | None, device_id: str) -> dict[str, Any]:
+    """Send a draft PO for approval: draft -> pending_approval.
+
+    Only the purchasing.create permission is needed to submit; approval is a
+    separate purchasing.approve decision by somebody other than the creator.
+    """
     order = await db.scalar(select(PurchaseOrder).where(
-        PurchaseOrder.id == order_id, PurchaseOrder.tenant_id == tenant_id))
+        PurchaseOrder.id == order_id, PurchaseOrder.tenant_id == tenant_id).with_for_update())
     if not order:
         raise ValueError("purchase order not found")
     if order.status != "draft":
-        raise ValueError(f"cannot approve purchase order in {order.status} status")
+        raise ValueError(f"cannot submit a purchase order in {order.status} status")
+    lines = (await db.scalars(select(PurchaseOrderLine).where(
+        PurchaseOrderLine.purchase_order_id == order.id))).all()
+    if not lines:
+        raise ValueError("add at least one item before submitting for approval")
+    order.status = "pending_approval"
+    order.submitted_at = datetime.now(timezone.utc)
+    order.subtotal = money(sum((line.ordered_quantity * line.unit_cost for line in lines), Decimal(0)))
+    await audit(db, tenant_id, "purchase_order.submitted", "purchase_order", str(order.id), {
+        "order_number": order.order_number, "subtotal": str(order.subtotal),
+        "line_count": len(lines),
+    }, device_id)
+    return {"purchase_order_id": str(order.id), "status": order.status}
+
+
+async def approve_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID,
+                                 device_id: str, approver_user_id: uuid.UUID | None = None):
+    """Approve a submitted PO: pending_approval -> approved.
+
+    Separation of duties: the order's creator cannot approve their own
+    purchase. System-automated approvals (offline sync replay, stock upload)
+    carry no approver identity and skip that check deliberately.
+    """
+    order = await db.scalar(select(PurchaseOrder).where(
+        PurchaseOrder.id == order_id, PurchaseOrder.tenant_id == tenant_id).with_for_update())
+    if not order:
+        raise ValueError("purchase order not found")
+    if order.status != "pending_approval":
+        raise ValueError(
+            f"only a purchase order sent for approval can be approved (this one is {order.status})")
+    if (approver_user_id is not None and order.created_by_user_id is not None
+            and uuid.UUID(str(approver_user_id)) == uuid.UUID(str(order.created_by_user_id))):
+        raise ValueError("you cannot approve a purchase order you raised; "
+                         "another approver must review it")
     if order.supplier_invoice_total is not None and money(order.subtotal) != money(order.supplier_invoice_total):
-        difference = money(order.supplier_invoice_total) - money(order.subtotal)
+        difference = money(order.supplier_invoice_total) - order.subtotal
         raise ValueError(f"supplier invoice does not balance: difference={difference}")
     order.status = "approved"
+    order.approved_by_user_id = approver_user_id
     await audit(db, tenant_id, "purchase_order.approved", "purchase_order", str(order.id),
                 {"order_number": order.order_number}, device_id)
     return {"purchase_order_id": str(order.id), "status": order.status}
+
+
+async def reject_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID,
+                                reason: str, approver_user_id: uuid.UUID | None,
+                                device_id: str) -> dict[str, Any]:
+    """Send a submitted PO back to draft with the approver's reason recorded."""
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("a rejection requires a reason")
+    order = await db.scalar(select(PurchaseOrder).where(
+        PurchaseOrder.id == order_id, PurchaseOrder.tenant_id == tenant_id).with_for_update())
+    if not order:
+        raise ValueError("purchase order not found")
+    if order.status != "pending_approval":
+        raise ValueError(f"cannot reject a purchase order in {order.status} status")
+    if (approver_user_id is not None and order.created_by_user_id is not None
+            and uuid.UUID(str(approver_user_id)) == uuid.UUID(str(order.created_by_user_id))):
+        raise ValueError("you cannot review a purchase order you raised; "
+                         "another approver must review it")
+    order.status = "draft"
+    order.submitted_at = None
+    order.notes = f"{order.notes or ''}\nRejected {datetime.now(timezone.utc):%Y-%m-%d}: {reason}".strip()
+    await audit(db, tenant_id, "purchase_order.rejected", "purchase_order", str(order.id), {
+        "order_number": order.order_number, "reason": reason,
+    }, device_id, reason=reason)
+    return {"purchase_order_id": str(order.id), "status": order.status}
+
+
+async def list_purchase_orders(db: AsyncSession, tenant_id: uuid.UUID,
+                               status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    """Recent POs with supplier and creator names, for queues and registers."""
+    filters = [PurchaseOrder.tenant_id == tenant_id]
+    if status:
+        filters.append(PurchaseOrder.status == status)
+    rows = (await db.execute(
+        select(PurchaseOrder, Supplier.name, User.full_name)
+        .join(Supplier, Supplier.id == PurchaseOrder.supplier_id)
+        .outerjoin(User, User.id == PurchaseOrder.created_by_user_id)
+        .where(*filters)
+        .order_by(PurchaseOrder.created_at.desc()).limit(min(limit, 500)))).all()
+    return [{"id": str(order.id), "order_number": order.order_number,
+             "supplier_name": supplier_name,
+             "branch_id": str(order.branch_id), "status": order.status,
+             "subtotal": str(order.subtotal),
+             "invoice_total": str(order.supplier_invoice_total) if order.supplier_invoice_total is not None else None,
+             "created_by_user_id": str(order.created_by_user_id) if order.created_by_user_id else None,
+             "created_by_name": creator_name,
+             "submitted_at": order.submitted_at.isoformat() if order.submitted_at else None,
+             "created_at": order.created_at.isoformat() if order.created_at else None,
+             "notes": order.notes}
+            for order, supplier_name, creator_name in rows]
 
 
 async def receive_purchase_order(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID,
@@ -1130,3 +1223,190 @@ async def list_supplier_returns(db: AsyncSession, tenant_id: uuid.UUID,
              "total": str(item.total), "status": item.status,
              "created_at": item.created_at.isoformat() if item.created_at else None}
             for item, name in rows]
+
+
+# ---------------------------------------------------------------- document parsing
+import csv
+import io
+
+from app.models.catalog import Product as _Product
+
+_HEADER_ALIASES = {
+    "sku": {"sku", "stock code", "stock_code", "code", "item code", "product code", "barcode"},
+    "name": {"name", "item", "item name", "product", "product name", "description", "item description"},
+    "quantity": {"qty", "quantity", "units", "ordered", "ordered qty", "count"},
+    "unit_cost": {"cost", "unit cost", "unit_cost", "unit price", "price", "rate", "buy price", "cost price"},
+}
+_QTY_RE = {"quantity", "qty", "units", "ordered", "count"}
+
+
+def _normalise_header(value: str) -> str:
+    return str(value or "").strip().lower()
+
+
+def _match_columns(header: list[str]) -> dict[str, int]:
+    """Map sku/name/quantity/unit_cost to column indexes from a header row."""
+    mapping: dict[str, int] = {}
+    for index, value in enumerate(header):
+        normalised = _normalise_header(value)
+        if not normalised:
+            continue
+        for field, aliases in _HEADER_ALIASES.items():
+            if field in mapping:
+                continue
+            if normalised in aliases or any(normalised.startswith(alias) for alias in aliases):
+                mapping[field] = index
+                break
+    return mapping
+
+
+def _parse_quantity(value) -> Decimal | None:
+    if value is None:
+        return None
+    text = str(value).strip().replace(",", "")
+    if not text:
+        return None
+    try:
+        number = Decimal(text)
+    except Exception:
+        return None
+    return number if number > 0 else None
+
+
+def _parse_cost(value) -> Decimal | None:
+    if value is None:
+        return None
+    text = str(value).strip().replace(",", "").replace("₦", "").replace("NGN", "").replace("#", "")
+    if not text:
+        return None
+    try:
+        number = Decimal(text)
+    except Exception:
+        return None
+    return number if number >= 0 else None
+
+
+async def _match_products(db: AsyncSession, tenant_id: uuid.UUID,
+                          rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach product_id where the SKU, barcode, or name matches the catalogue."""
+    candidates = [row for row in rows if not row["product_id"]]
+    if not candidates:
+        return rows
+    codes = {row["sku"].strip().upper() for row in candidates if row.get("sku")}
+    names = {row["name"].strip().lower() for row in candidates if row.get("name")}
+    products = (await db.scalars(select(_Product).where(
+        _Product.tenant_id == tenant_id))).all()
+    by_code = {}
+    by_name = {}
+    for product in products:
+        if product.sku:
+            by_code[product.sku.strip().upper()] = product
+        if product.barcode:
+            by_code.setdefault(product.barcode.strip().upper(), product)
+        if product.name:
+            by_name.setdefault(product.name.strip().lower(), product)
+    for row in rows:
+        if row["product_id"]:
+            continue
+        product = by_code.get((row.get("sku") or "").strip().upper()) \
+            or by_name.get((row.get("name") or "").strip().lower())
+        if product:
+            row["product_id"] = str(product.id)
+            row["product_name"] = product.name
+            if row.get("unit_cost") is None:
+                row["unit_cost"] = str(product.cost_price)
+    return rows
+
+
+async def parse_purchase_document(db: AsyncSession, tenant_id: uuid.UUID,
+                                  filename: str, content: bytes) -> dict[str, Any]:
+    """Extract order lines from an uploaded supplier sheet (xlsx/csv/pdf).
+
+    Everything parsed lands in the editable review grid on the client —
+    nothing here creates an order, matches are suggestions the buyer can
+    override row by row before submitting.
+    """
+    lower = (filename or "").lower()
+    raw_rows: list[list[str]] = []
+    warnings: list[str] = []
+    if lower.endswith((".xlsx", ".xlsm")):
+        from openpyxl import load_workbook
+        try:
+            workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+        except Exception:
+            raise ValueError("that file could not be read as an .xlsx spreadsheet")
+        sheet = workbook.active
+        for row in sheet.iter_rows(values_only=True):
+            raw_rows.append(["" if value is None else str(value) for value in row])
+        workbook.close()
+    elif lower.endswith(".csv") or lower.endswith(".txt"):
+        text = content.decode("utf-8-sig", errors="replace")
+        raw_rows = [row for row in csv.reader(io.StringIO(text))]
+    elif lower.endswith(".pdf"):
+        from pypdf import PdfReader
+        try:
+            reader = PdfReader(io.BytesIO(content))
+            pages = [page.extract_text() or "" for page in reader.pages]
+        except Exception:
+            raise ValueError("that file could not be read as a PDF document")
+        for page in pages:
+            for line in page.splitlines():
+                line = line.strip()
+                if len(line) < 4:
+                    continue
+                # "3 Paracetamol 500mg 1,250.00" or "SKU-1 3 Paracetamol 1,250.00"
+                match = re.match(
+                    r"^(?:([A-Za-z0-9][A-Za-z0-9\-_/]{2,})\s+)?(\d+(?:[.,]\d+)?)\s+(.+?)\s+([\d,]+\.\d{2})$",
+                    line)
+                if match and not match.group(1).lower() in {"total", "subtotal", "grand", "amount"}:
+                    raw_rows.append([match.group(1) or "", match.group(2), match.group(3), match.group(4)])
+        if not raw_rows:
+            warnings.append("No line items could be recognised in the PDF text; "
+                            "type the lines manually or upload the sheet as Excel/CSV.")
+    else:
+        raise ValueError("upload an .xlsx, .csv, or .pdf supplier sheet")
+
+    if not raw_rows:
+        return {"items": [], "warnings": ["The file has no rows."]}
+
+    header = [_normalise_header(value) for value in raw_rows[0]]
+    columns = _match_columns(header)
+    data_rows = raw_rows[1:] if columns else raw_rows
+    if not columns:
+        # Positional fallback: code/name, quantity, price.
+        if raw_rows and len(raw_rows[0]) >= 3 and _parse_quantity(raw_rows[0][1]) is None \
+                and _parse_quantity(raw_rows[0][1]) is None:
+            warnings.append("No header row was recognised; using column order (item, qty, price).")
+        columns = {"sku": 0, "quantity": 1, "unit_cost": 2}
+        if raw_rows and all(len(row) < 3 for row in raw_rows[:5]):
+            columns = {"name": 0, "quantity": 1}
+            warnings.append("Only two columns were found; the file needs item, quantity, and price columns.")
+
+    items: list[dict[str, Any]] = []
+    skipped = 0
+    for row in data_rows[:500]:
+        if not any(str(cell or "").strip() for cell in row):
+            continue
+        name = str(row[columns["name"]]).strip() if columns.get("name") is not None and columns["name"] < len(row) \
+            else (str(row[columns["sku"]]).strip() if columns.get("sku") is not None and columns["sku"] < len(row) else "")
+        sku = str(row[columns["sku"]]).strip() if columns.get("sku") is not None and columns["sku"] < len(row) else ""
+        quantity = _parse_quantity(row[columns["quantity"]]) if columns.get("quantity") is not None and columns["quantity"] < len(row) else None
+        unit_cost = _parse_cost(row[columns["unit_cost"]]) if columns.get("unit_cost") is not None and columns["unit_cost"] < len(row) else None
+        if not name and not sku:
+            skipped += 1
+            continue
+        if quantity is None:
+            skipped += 1
+            continue
+        items.append({"sku": sku, "name": name or sku, "quantity": str(quantity),
+                      "unit_cost": str(unit_cost) if unit_cost is not None else None,
+                      "product_id": None, "product_name": None, "matched": False})
+    if skipped:
+        warnings.append(f"{skipped} row(s) skipped: no item name or a missing/zero quantity.")
+    items = await _match_products(db, tenant_id, items)
+    for item in items:
+        item["matched"] = bool(item["product_id"])
+    return {"items": items[:500], "warnings": warnings}
+
+
+

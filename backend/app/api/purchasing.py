@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,7 +32,10 @@ from app.services.purchasing import (
     cancel_purchase_order,
     create_purchase_order,
     draft_purchase_order_from_suggestions,
+    parse_purchase_document,
     reorder_suggestions,
+    reject_purchase_order,
+    submit_purchase_order,
     create_supplier_return,
     void_supplier_return,
     list_supplier_returns,
@@ -133,7 +136,8 @@ async def create_order(data: PurchaseOrderCreate, actor: CurrentActor = Depends(
         payload["purchase_order_id"] = str(uuid.uuid4())
         for line in payload["lines"]:
             line["purchase_order_line_id"] = str(uuid.uuid4())
-    result = await create_purchase_order(db, actor.tenant_id, payload, str(actor.user_id))
+    result = await create_purchase_order(db, actor.tenant_id, payload, str(actor.user_id),
+                                         user_id=actor.user_id)
     if edge_mode_enabled() and not result.get("duplicate"):
         # The local service generated the final order number. Preserve it so
         # cloud and local receipts use the identical purchase-order reference.
@@ -310,12 +314,63 @@ async def approve_order(order_id: uuid.UUID, actor: CurrentActor = Depends(curre
     assert_branch_access(actor, order.branch_id)
     branch_ids = [str(order.branch_id)]
     assert_local_branch_scope(branch_ids)
-    result = await approve_purchase_order(db, actor.tenant_id, order_id, str(actor.user_id))
+    result = await approve_purchase_order(db, actor.tenant_id, order_id, str(actor.user_id),
+                                          approver_user_id=actor.user_id)
     if edge_mode_enabled():
         await enqueue_local_command(db, actor.tenant_id, "purchasing.approve", actor.user_id,
                                     branch_ids, {"order_id": str(order_id)})
     await db.commit()
     return result
+
+
+@router.post("/orders/{order_id}/submit")
+async def submit_for_approval(order_id: uuid.UUID, actor: CurrentActor = Depends(current_actor),
+                              db: AsyncSession = Depends(get_db)):
+    """Send a draft PO for approval (creator action)."""
+    await authorize(db, actor, "purchasing.create")
+    try:
+        result = await submit_purchase_order(db, actor.tenant_id, order_id,
+                                             actor.user_id, str(actor.user_id))
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
+
+
+@router.post("/orders/{order_id}/reject")
+async def reject_submitted_order(order_id: uuid.UUID, data: dict,
+                                 actor: CurrentActor = Depends(current_actor),
+                                 db: AsyncSession = Depends(get_db)):
+    """Send a submitted PO back to draft with a recorded reason (approver action)."""
+    await authorize(db, actor, "purchasing.approve", request=data)
+    try:
+        result = await reject_purchase_order(db, actor.tenant_id, order_id,
+                                             (data.get("reason") or "").strip(),
+                                             actor.user_id, str(actor.user_id))
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+    await db.commit()
+    return result
+
+
+@router.post("/parse-document")
+async def parse_supplier_sheet(file: UploadFile = File(...),
+                               actor: CurrentActor = Depends(current_actor),
+                               db: AsyncSession = Depends(get_db)):
+    """Parse an uploaded supplier sheet (xlsx/csv/pdf) into editable order lines.
+
+    Nothing is created: the response is a set of suggested lines (matched to
+    the catalogue where possible) that the buyer edits before submitting.
+    """
+    await authorize(db, actor, "purchasing.create")
+    content_bytes = await file.read()
+    if len(content_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(400, "that file is larger than 10MB")
+    try:
+        return await parse_purchase_document(db, actor.tenant_id, file.filename or "", content_bytes)
+    except ValueError as caught:
+        raise HTTPException(400, str(caught)) from caught
+
 
 
 @router.post("/orders/{order_id}/cancel")
@@ -381,6 +436,9 @@ async def get_order(order_id: uuid.UUID, actor: CurrentActor = Depends(current_a
             "supplier_invoice_number": order.supplier_invoice_number,
             "delivery_note_number": order.delivery_note_number,
             "supplier_invoice_total": str(order.supplier_invoice_total) if order.supplier_invoice_total is not None else None,
+            "created_by_user_id": str(order.created_by_user_id) if order.created_by_user_id else None,
+            "approved_by_user_id": str(order.approved_by_user_id) if order.approved_by_user_id else None,
+            "submitted_at": order.submitted_at.isoformat() if order.submitted_at else None,
             "locked": order.status == "received", "locked_at": order.locked_at.isoformat() if order.locked_at else None,
             "lines": [{"id": str(line.id), "product_id": str(line.product_id),
                        "product_name": product.name, "manufacturer": product.manufacturer,
@@ -482,6 +540,8 @@ async def list_orders(branch_id: uuid.UUID | None = None, status: str | None = N
              "subtotal": str(order.subtotal), "supplier_invoice_number": order.supplier_invoice_number,
              "delivery_note_number": order.delivery_note_number,
              "supplier_invoice_total": str(order.supplier_invoice_total) if order.supplier_invoice_total is not None else None,
+             "created_by_user_id": str(order.created_by_user_id) if order.created_by_user_id else None,
+             "submitted_at": order.submitted_at.isoformat() if order.submitted_at else None,
              "locked": order.status == "received", "locked_at": order.locked_at.isoformat() if order.locked_at else None,
              "created_at": order.created_at.isoformat()}
             for order, supplier in rows]

@@ -30,10 +30,17 @@ class PurchaseOrder(UUIDAuditMixin, Base):
     supplier_invoice_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
     delivery_note_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
     supplier_invoice_total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
-    status: Mapped[str] = mapped_column(String(30), default="draft")
+    status: Mapped[str] = mapped_column(String(30), default="draft", index=True)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     subtotal: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Approval workflow: who raised the PO, when it was sent for approval,
+    # and who approved it. The creator can never approve their own order.
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id"), nullable=True, index=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id"), nullable=True)
 
 
 class PurchaseOrderLine(UUIDAuditMixin, Base):
