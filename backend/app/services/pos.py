@@ -260,7 +260,8 @@ async def open_cash_session(db: AsyncSession, tenant_id: uuid.UUID, branch_id: u
                             work_period_started_at: datetime | None = None,
                             work_period_ends_at: datetime | None = None,
                             session_id: uuid.UUID | None = None,
-                            session_number: str | None = None):
+                            session_number: str | None = None,
+                            till_device_code: str | None = None):
     now = datetime.now(timezone.utc)
     period_start = _work_period(work_period_started_at, "work period opening") or now
     period_end = _work_period(work_period_ends_at, "work period closing")
@@ -282,6 +283,16 @@ async def open_cash_session(db: AsyncSession, tenant_id: uuid.UUID, branch_id: u
         CashPoint.branch_id == branch_id, CashPoint.active.is_(True)).with_for_update())
     if not cash_point:
         raise ValueError("cash point is not available at this branch")
+    # Per-PC licensing control: a terminal bound to a paired till PC only
+    # opens for requests presenting that PC's device code. The check lives in
+    # the till's own request path (the local API), not in offline replay.
+    from app.models.sales import TillDevice
+    binding = await db.scalar(select(TillDevice).where(
+        TillDevice.cash_point_id == cash_point_id, TillDevice.status == "approved"))
+    if binding and (till_device_code or "").strip().upper() != binding.device_code:
+        raise ValueError(
+            f"terminal {cash_point.number} is bound to till '{binding.name}'; "
+            "open the session from that PC or rebind the terminal in Till PCs")
     occupied = await db.scalar(select(CashSession.id).where(
         CashSession.tenant_id == tenant_id, CashSession.cash_point_id == cash_point.id,
         CashSession.status == "open").limit(1))

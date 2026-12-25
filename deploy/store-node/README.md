@@ -26,6 +26,25 @@ LAN requires an explicit `STORE_WEB_BIND`, firewall policy, and TLS reverse
 proxy. Keep `STORE_API_BIND` loopback: staff browsers access it through the
 same-origin local web proxy. Do not publish Postgres or the node secret.
 
+## Multi-till LAN mode
+
+One Hub PC serves every till in the shop over the store router:
+
+1. On the Hub, set `STORE_WEB_BIND=0.0.0.0` in `.env` and add the Hub's LAN
+   address to `ALLOWED_HOSTS` (e.g. `ALLOWED_HOSTS=192.168.1.2,localhost`).
+   Restart the stack. Tills open `http://<hub-ip>:3000` in the StoreHub Till
+   shell (see `desktop/till/`) or any browser.
+2. Register each till PC: **Store → Till PCs → Add till PC** (choose a device
+   code like `TILL-A1`), then on that PC open the POS terminal-session screen
+   and enter the same code under "This PC's till code".
+3. Approve the till and bind it to a terminal slot. A bound slot only opens
+   sessions from requests carrying that PC's code — the per-PC licensing
+   control. Unbound slots open from any signed-in staff PC.
+4. The API itself stays loopback (`STORE_API_BIND`): tills reach the API
+   through the same-origin web proxy, so no CORS or extra TLS terminates at
+   the API. For LAN confidentiality use a router with client isolation off
+   and Wi-Fi (WPA2/WPA3) — the same trust model as any POS LAN.
+
 ## Current scope
 
 The agent reports local database/disk health and establishes an authenticated,

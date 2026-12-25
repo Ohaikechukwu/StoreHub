@@ -218,3 +218,29 @@ class GiftCardTransaction(UUIDAuditMixin, Base):
     balance_after: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     sale_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sales.id"), nullable=True, index=True)
     note: Mapped[str | None] = mapped_column(String(240), nullable=True)
+
+
+class TillDevice(UUIDAuditMixin, Base):
+    """A paired till PC on the store LAN.
+
+    Tills self-register with a device code after a staff login; an
+    administrator approves the device and may bind it to one numbered
+    terminal slot. A bound terminal can only open sessions from its paired
+    PC's requests — the per-PC licensing control for multi-till stores.
+    """
+
+    __tablename__ = "till_devices"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+    branch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("branches.id"), index=True)
+    device_code: Mapped[str] = mapped_column(String(80))
+    name: Mapped[str] = mapped_column(String(120))
+    cash_point_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("cash_points.id"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    approved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "device_code", name="uq_till_devices_tenant_code"),
+        UniqueConstraint("cash_point_id", name="uq_till_devices_cash_point"),
+    )

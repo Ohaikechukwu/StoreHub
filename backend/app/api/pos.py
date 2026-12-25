@@ -2,7 +2,8 @@ import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -336,18 +337,23 @@ async def pos_customer_loyalty(customer_id: uuid.UUID, actor: CurrentActor = Dep
 
 
 @router.post("/sessions/open")
-async def open_session(data: CashSessionOpen, actor: CurrentActor = Depends(current_actor),
+async def open_session(data: CashSessionOpen, request: Request,
+                       actor: CurrentActor = Depends(current_actor),
                        db: AsyncSession = Depends(get_db)):
     await authorize(db, actor, "cash_sessions.open", request=data.model_dump(mode="json"))
     assert_branch_access(actor, data.branch_id)
     branch_ids = [str(data.branch_id)]
     assert_local_branch_scope(branch_ids)
     local_session_id = uuid.uuid4() if edge_mode_enabled() else None
+    # The till shell stamps every request with its paired device code; a
+    # terminal bound to a till only opens from that PC's requests.
+    till_device_code = request.headers.get("x-till-device")
     result = await open_cash_session(db, actor.tenant_id, data.branch_id, data.cash_point_id,
                                      actor.user_id, data.opening_cash, str(actor.user_id),
                                      work_period_started_at=data.work_period_started_at,
                                      work_period_ends_at=data.work_period_ends_at,
-                                     session_id=local_session_id)
+                                     session_id=local_session_id,
+                                     till_device_code=till_device_code)
     if edge_mode_enabled():
         payload = data.model_dump(mode="json")
         payload.update({"cash_session_id": result["cash_session_id"],

@@ -46,6 +46,7 @@ from app.models.sales import (
                                    HeldSale,
                                    GiftCard,
                                    GiftCardTransaction,
+                                   TillDevice,
                                    HeldSaleLine,
                                    Payment,
                                    Quote,
