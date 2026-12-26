@@ -473,7 +473,10 @@ async def bootstrap_store_node(node: Annotated[StoreNode, Depends(current_store_
                    "public_id": str(tenant.public_id),
                    "currency": tenant.currency, "active": tenant.active,
                    "licensed_modules": filter_licensed_modules(tenant.licensed_modules or []),
-                   "cash_point_limit": tenant.cash_point_limit},
+                   "cash_point_limit": tenant.cash_point_limit,
+                   "license_plan_id": str(tenant.license_plan_id) if tenant.license_plan_id else None,
+                   "license_plan_expires_at": tenant.license_plan_expires_at.isoformat() if tenant.license_plan_expires_at else None,
+                   },
         "module_licenses": [{"module": row.module, "active": row.active,
                              "expires_at": row.expires_at.isoformat() if row.expires_at else None}
                             for row in (await db.scalars(select(TenantModuleLicense).where(

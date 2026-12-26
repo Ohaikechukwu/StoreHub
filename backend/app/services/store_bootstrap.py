@@ -28,11 +28,14 @@ async def apply_bootstrap(db: AsyncSession, snapshot: dict[str, Any]) -> None:
         raise ValueError("a store node database may contain only its enrolled tenant")
     if existing:
         return
+    plan_expires = tenant_data.get("license_plan_expires_at")
     tenant = Tenant(id=tenant_id, name=tenant_data["name"], slug=tenant_data["slug"],
                     public_id=uuid.UUID(tenant_data["public_id"]),
                     currency=tenant_data["currency"], active=tenant_data["active"],
                     licensed_modules=tenant_data.get("licensed_modules") or [],
-                    cash_point_limit=tenant_data.get("cash_point_limit", 0))
+                    cash_point_limit=tenant_data.get("cash_point_limit", 0),
+                    license_plan_id=uuid.UUID(tenant_data["license_plan_id"]) if tenant_data.get("license_plan_id") else None,
+                    license_plan_expires_at=datetime.fromisoformat(plan_expires) if plan_expires else None)
     db.add(tenant)
     # PostgreSQL enforces foreign keys at insert time and the unit of work
     # does not order unrelated mappers, so each FK boundary is flushed
@@ -117,6 +120,9 @@ async def refresh_reference_data(db: AsyncSession, snapshot: dict[str, Any]) -> 
     tenant.active = tenant_data["active"]
     tenant.licensed_modules = tenant_data.get("licensed_modules") or []
     tenant.cash_point_limit = tenant_data.get("cash_point_limit", 0)
+    tenant.license_plan_id = uuid.UUID(tenant_data["license_plan_id"]) if tenant_data.get("license_plan_id") else None
+    plan_expires = tenant_data.get("license_plan_expires_at")
+    tenant.license_plan_expires_at = datetime.fromisoformat(plan_expires) if plan_expires else None
 
     settings_data = snapshot.get("settings") or {}
     tenant_settings = await db.scalar(select(TenantSettings).where(TenantSettings.tenant_id == tenant_id))

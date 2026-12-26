@@ -7,7 +7,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements.txt ./requirements.txt
-RUN apt-get update && apt-get install --no-install-recommends -y postgresql-client \
+# postgresql-client-16 (PGDG) so pg_dump matches the node's PostgreSQL 16
+# server version during store-node backup manifests.
+RUN apt-get update && apt-get install --no-install-recommends -y curl ca-certificates gnupg \
+    && install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update && apt-get install --no-install-recommends -y postgresql-client-16 \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --upgrade pip && pip install -r requirements.txt \
     && useradd --system --uid 10001 --create-home appuser \
