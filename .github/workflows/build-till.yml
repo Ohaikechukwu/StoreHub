@@ -1,4 +1,4 @@
-name: Build StoreHub Till installer (Windows)
+name: Build StoreHub installers (Windows)
 
 on:
   workflow_dispatch:
@@ -26,3 +26,63 @@ jobs:
           path: |
             desktop/till/src-tauri/target/release/bundle/msi/*.msi
             desktop/till/src-tauri/target/release/bundle/nsis/*.exe
+
+  build-hub:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # --- Portable PostgreSQL 16 binaries (Windows amd64) ---
+      - name: Download portable PostgreSQL
+        shell: pwsh
+        run: |
+          $url = "https://repo1.maven.org/maven2/io/zonky/test.postgres/embedded-postgres-binaries-windows-amd64/16.2.0/embedded-postgres-binaries-windows-amd64-16.2.0.jar"
+          Invoke-WebRequest -Uri $url -OutFile pg.jar
+          Expand-Archive -Path pg.jar -DestinationPath pg-extract -Force
+          New-Item -ItemType Directory -Force -Path hub-package/pgsql | Out-Null
+          tar -xf pg-extract/postgres-windows-amd64.txz -C hub-package/pgsql
+
+      # --- Backend (Python 3.13 + dependencies, target Windows) ---
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Stage backend
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path hub-packageackend | Out-Null
+          Copy-Item -Recurse backendpp hub-packageackendpp
+          Copy-Item -Recurse backendlembic hub-packageackendlembic
+          Copy-Item backendlembic.ini hub-packageackendlembic.ini
+          Copy-Item backend
+equirements.txt hub-packageackend
+equirements.txt
+
+      # --- Frontend (Next.js standalone build) ---
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build staff web (standalone)
+        working-directory: frontend
+        shell: pwsh
+        env:
+          NEXT_PUBLIC_API_URL: /edge-api
+          NEXT_PUBLIC_TENANT_KEY: "445f4627-78c0-4228-af85-b3cd85a13c41"
+        run: |
+          npm ci
+          npm run build
+
+      - name: Assemble hub package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path hub-packagerontend | Out-Null
+          Copy-Item -Recurse frontend\.next\standalone hub-packagerontend\server
+          Copy-Item -Recurse frontend\.next\static hub-packagerontend\server\.next\static
+          Copy-Item -Recurse frontend\public hub-packagerontend\server\public
+          Copy-Item deploy\store-node\docker-compose.yml hub-package\ -ErrorAction SilentlyContinue
+          Copy-Item deploy\store-node\README.md hub-package          Copy-Item desktop\hub\START-HUB.ps1 hub-package\START-HUB.ps1
+
+      - name: Upload hub package
+        uses: actions/upload-artifact@v4
+        with:
+          name: StoreHub-Hub-package
+          path: hub-package
