@@ -60,6 +60,7 @@ services:
       args:
         NEXT_PUBLIC_API_URL: /edge-api
         EDGE_API_UPSTREAM: http://api:8000
+        NEXT_PUBLIC_TENANT_KEY: ${STORE_TENANT_PUBLIC_ID:-}
     restart: unless-stopped
     ports:
       - "${STORE_WEB_BIND:-127.0.0.1}:${STORE_WEB_HOST_PORT:-3000}:3000"
