@@ -18,17 +18,20 @@
     <div class="error" id="error"></div>
   </div>
   <script>
-    const { invoke } = window.__TAURI__;
-    async function connect() {
-      const value = document.getElementById("hub").value;
-      try {
-        const url = await invoke("set_hub_address", { raw: value });
-        location.href = url;
-      } catch (message) {
-        document.getElementById("error").textContent = String(message);
+    window.addEventListener("DOMContentLoaded", () => {
+      const invoke = window.__TAURI__.core.invoke;
+      const input = document.getElementById("hub");
+      if (window.__TAURI__ && window.__TAURI__.core) {
+        invoke("get_hub_address").then((value) => { if (value) input.value = value; });
       }
-    }
-    document.getElementById("hub").addEventListener("keydown", (e) => { if (e.key === "Enter") connect(); });
+      document.getElementById("connect-btn")?.addEventListener("click", connect);
+      function connect() {
+        invoke("set_hub_address", { raw: input.value })
+          .then(() => invoke("launch_hub", { raw: input.value }))
+          .catch((message) => { document.getElementById("error").textContent = String(message); });
+      }
+      window.connect = connect;
+    });
   </script>
 </body>
 </html>
