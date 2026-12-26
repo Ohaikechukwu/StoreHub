@@ -10,16 +10,23 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-rust@v1
+        with:
+          rust-version: stable
+
       - name: Build till shell
         working-directory: desktop/till
+        shell: pwsh
         run: |
           npm install
           npm run tauri build
-      - name: Upload installer
+
+      - name: Upload till installer
         uses: actions/upload-artifact@v4
         with:
           name: StoreHubTill-installer
@@ -36,31 +43,31 @@ jobs:
       - name: Download portable PostgreSQL
         shell: pwsh
         run: |
-          $url = "https://repo1.maven.org/maven2/io/zonky/test.postgres/embedded-postgres-binaries-windows-amd64/16.2.0/embedded-postgres-binaries-windows-amd64-16.2.0.jar"
+          $url = "https://repo1.maven.org/maven2/io/zonky/test.postgres/embedded-postgres-binaries-windows-amd64/16.4.0/embedded-postgres-binaries-windows-amd64-16.4.0.jar"
           Invoke-WebRequest -Uri $url -OutFile pg.jar
           Expand-Archive -Path pg.jar -DestinationPath pg-extract -Force
-          New-Item -ItemType Directory -Force -Path hub-package/pgsql | Out-Null
-          tar -xf pg-extract/postgres-windows-amd64.txz -C hub-package/pgsql
+          New-Item -ItemType Directory -Force -Path "hub-package/pgsql" | Out-Null
+          tar -xf "pg-extract/postgres-windows-amd64.txz" -C "hub-package/pgsql"
 
       # --- Backend (Python 3.13 + dependencies, target Windows) ---
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
       - name: Stage backend
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path hub-packageackend | Out-Null
-          Copy-Item -Recurse backendpp hub-packageackendpp
-          Copy-Item -Recurse backendlembic hub-packageackendlembic
-          Copy-Item backendlembic.ini hub-packageackendlembic.ini
-          Copy-Item backend
-equirements.txt hub-packageackend
-equirements.txt
+          New-Item -ItemType Directory -Force -Path "hub-package/backend" | Out-Null
+          Copy-Item -Recurse "backend/app" "hub-package/backend/app"
+          Copy-Item -Recurse "backend/alembic" "hub-package/backend/alembic"
+          Copy-Item "backend/alembic.ini" "hub-package/backend/alembic.ini"
+          Copy-Item "backend/requirements.txt" "hub-package/backend/requirements.txt"
 
       # --- Frontend (Next.js standalone build) ---
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+
       - name: Build staff web (standalone)
         working-directory: frontend
         shell: pwsh
@@ -74,15 +81,14 @@ equirements.txt
       - name: Assemble hub package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path hub-packagerontend | Out-Null
-          Copy-Item -Recurse frontend\.next\standalone hub-packagerontend\server
-          Copy-Item -Recurse frontend\.next\static hub-packagerontend\server\.next\static
-          Copy-Item -Recurse frontend\public hub-packagerontend\server\public
-          Copy-Item deploy\store-node\docker-compose.yml hub-package\ -ErrorAction SilentlyContinue
-          Copy-Item deploy\store-node\README.md hub-package          Copy-Item desktop\hub\START-HUB.ps1 hub-package\START-HUB.ps1
+          New-Item -ItemType Directory -Force -Path "hub-package/frontend" | Out-Null
+          Copy-Item -Recurse "frontend/.next/standalone" "hub-package/frontend/server"
+          Copy-Item -Recurse "frontend/.next/static" "hub-package/frontend/server/.next/static"
+          Copy-Item -Recurse "frontend/public" "hub-package/frontend/server/public"
+          Copy-Item "desktop/hub/START-HUB.ps1" "hub-package/START-HUB.ps1"
 
       - name: Upload hub package
         uses: actions/upload-artifact@v4
         with:
           name: StoreHub-Hub-package
-          path: hub-package
+          path: "hub-package/"
