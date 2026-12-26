@@ -350,6 +350,9 @@ def post_json(path: str, payload: dict) -> dict:
             "Content-Type": "application/json",
             "X-Store-Node-ID": settings.edge_node_id,
             "X-Store-Node-Secret": settings.edge_node_secret,
+            # Free ngrok endpoints interject a browser-warning page unless
+            # this header is present; harmless for every other target.
+            "ngrok-skip-browser-warning": "1",
         },
         method="POST",
     )
@@ -362,7 +365,8 @@ def get_json(path: str) -> dict:
     request = urllib.request.Request(
         f"{settings.edge_cloud_url.rstrip('/')}{path}",
         headers={"X-Store-Node-ID": settings.edge_node_id,
-                 "X-Store-Node-Secret": settings.edge_node_secret},
+                 "X-Store-Node-Secret": settings.edge_node_secret,
+                 "ngrok-skip-browser-warning": "1"},
         method="GET",
     )
     with urllib.request.urlopen(request, timeout=60) as response:
