@@ -43,7 +43,7 @@ jobs:
       - name: Download portable PostgreSQL
         shell: pwsh
         run: |
-          $url = "https://repo1.maven.org/maven2/io/zonky/test.postgres/embedded-postgres-binaries-windows-amd64/16.4.0/embedded-postgres-binaries-windows-amd64-16.4.0.jar"
+          $url = "https://repo1.maven.org/maven2/io/zonky/test.postgres/embedded-postgres-binaries-windows-amd64/16.9.0/embedded-postgres-binaries-windows-amd64-16.9.0.jar"
           Invoke-WebRequest -Uri $url -OutFile pg.jar
           Expand-Archive -Path pg.jar -DestinationPath pg-extract -Force
           New-Item -ItemType Directory -Force -Path "hub-package/pgsql" | Out-Null
