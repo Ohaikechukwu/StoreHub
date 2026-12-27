@@ -89,8 +89,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path "hub-package/backend/venv/Lib/site-packages" | Out-Null
           Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip" -OutFile py-embed.zip
           Expand-Archive -Path py-embed.zip -DestinationPath "hub-package/backend/venv" -Force
+          # ._pth files run isolated mode (implies -E -P -s): cwd is never
+          # prepended, and PYTHONPATH is ignored, so "python -m uvicorn
+          # app.main:app" from backend\ cannot resolve app.main on its own.
+          # ".." puts the venv's parent (backend\, where app\ lives) on
+          # sys.path for every run of this interpreter.
           Set-Content -Path "hub-package/backend/venv/python313._pth" `
-            -Value @("python313.zip", ".", "Lib\site-packages", "import site") -Encoding ascii
+            -Value @("python313.zip", ".", "..", "Lib\site-packages", "import site") -Encoding ascii
           python -m pip install -r backend/requirements.txt --target hub-package/backend/venv/Lib/site-packages
           # Smoke-test the exact interpreter+packages the store will run —
           # catches ._pth / site-packages wiring mistakes at build time.
