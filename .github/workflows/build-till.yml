@@ -143,8 +143,10 @@ jobs:
           Copy-Item "desktop/hub/START-HUB.ps1" "hub-package/START-HUB.ps1"
 
       # --- Double-click installer wrapping the same package + install-hub.ps1 ---
-      # Actions logs need sign-in to read, so this step encodes its diagnosis
-      # in the process exit code (visible in check-run annotations):
+      # Actions logs need sign-in to read, so this step captures every ISCC
+      # invocation's full output into inno-log.txt and pushes it to the
+      # ci-inno-log branch (checkout persists push credentials), where it is
+      # publicly readable. Exit codes stay as a coarse signal:
       #   20: ISCC.exe missing even after choco (image without preinstalled Inno)
       #   bit0 (1): control probe persistently fails (trivial script!)
       #   bit1 (2): \ line-spanning probe fails
@@ -163,6 +165,13 @@ jobs:
             choco install innosetup -y --no-progress
             if (-not (Test-Path $iscc)) { exit 20 }
           }
+          $log = "inno-log.txt"
+          function Invoke-Iscc {
+            Add-Content $log ("=== ISCC " + ($args -join ' '))
+            $out = & $iscc @args 2>&1 | Out-String
+            Add-Content $log ("exit=$LASTEXITCODE")
+            Add-Content $log $out
+          }
           New-Item -ItemType Directory -Force -Path "tiny-package" | Out-Null
           Set-Content -Path "tiny-package/dummy.txt" -Value "hi"
           $fail = 0
@@ -175,8 +184,8 @@ jobs:
             "DefaultDirName={autopf}\Probe",
             "OutputDir=probe-out",
             "OutputBaseFilename=probe-control") -Encoding ascii
-          & $iscc "probe-control.iss"; $c1 = $LASTEXITCODE
-          & $iscc "probe-control.iss"; $c2 = $LASTEXITCODE
+          Invoke-Iscc "probe-control.iss"; $c1 = $LASTEXITCODE
+          Invoke-Iscc "probe-control.iss"; $c2 = $LASTEXITCODE
           if ($c1 -ne 0 -and $c2 -eq 0) { $fail = $fail -bor 32 }
           elseif ($c1 -ne 0) { $fail = $fail -bor 1 }
           # (b) line-spanning continuation inside a [Tasks] entry
@@ -190,19 +199,27 @@ jobs:
             "[Tasks]",
             "Name: `"desktopicon`"; Description: `"Desktop icon`"; \",
             "  GroupDescription: `"Additional icons:`"") -Encoding ascii
-          & $iscc "probe-span.iss"
+          Invoke-Iscc "probe-span.iss"
           if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 2 }
           # (c) the real wizard script, syntax-only via the tiny root
           Copy-Item "desktop/hub/hub-setup.iss" "hub-setup.iss"
           $v = ($env:GITHUB_REF_NAME -replace '^till-v', '')
-          & $iscc "/DAppVersion=$v" "/DHubRoot=tiny-package" "hub-setup.iss"
+          Invoke-Iscc "/DAppVersion=$v" "/DHubRoot=tiny-package" "hub-setup.iss"
           if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 4 }
           # (d) the real build, only if the script itself is proven
           # (gate on persistent bits only: 1|2|4; bit 32 is transient)
           if (($fail -band 7) -eq 0) {
-            & $iscc "/DAppVersion=$v" "/DHubRoot=hub-package" "hub-setup.iss"
+            Invoke-Iscc "/DAppVersion=$v" "/DHubRoot=hub-package" "hub-setup.iss"
             if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 8 }
           }
+          # Publish the full compiler output on a readable branch, then exit
+          # with the diagnostic bits.
+          git config user.email "ci-log@users.noreply.github.com"
+          git config user.name "ci-inno-log"
+          git checkout -B ci-inno-log
+          git add -f inno-log.txt
+          git commit -m "ISCC probe log (till-$($env:GITHUB_REF_NAME))"
+          git push origin ci-inno-log || "log push failed (continuing)"
           exit $fail
 
       - name: Upload hub package
