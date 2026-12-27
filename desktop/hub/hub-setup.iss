@@ -40,7 +40,7 @@ Source: "{#HubRoot}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs
 
 [INI]
 Filename: "{userdesktop}\StoreHub.url"; Section: "InternetShortcut"; \
-  Key: "URL"; StringValue: "http://localhost:3000"; Tasks: desktopicon
+  Key: "URL"; String: "http://localhost:3000"; Tasks: desktopicon
 
 [Icons]
 Name: "{userdesktop}\StoreHub"; Filename: "{userdesktop}\StoreHub.url"; \
