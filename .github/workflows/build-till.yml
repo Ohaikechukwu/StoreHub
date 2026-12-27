@@ -143,6 +143,13 @@ jobs:
           Copy-Item "desktop/hub/START-HUB.ps1" "hub-package/START-HUB.ps1"
 
       # --- Double-click installer wrapping the same package + install-hub.ps1 ---
+      # Actions logs need sign-in to read, so this step encodes its diagnosis
+      # in the process exit code (visible in check-run annotations):
+      #   bit0 (1): control probe failed  -> ISCC/environment problem
+      #   bit1 (2): spanning probe failed -> \ line-spanning illegal in sections
+      #   bit2 (4): wizard script failed against tiny-package -> .iss content bug
+      #   bit3 (8): wizard failed against the real hub-package -> packaging issue
+      # Exit 0 = wizard built normally.
       - name: Build hub setup wizard (Inno Setup)
         shell: pwsh
         run: |
@@ -154,11 +161,43 @@ jobs:
             choco install innosetup -y --no-progress
             if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc after choco install" }
           }
-          # Inno resolves Source/Output paths relative to the .iss location;
-          # copy it to the repo root so hub-package/ resolves directly.
+          New-Item -ItemType Directory -Force -Path "tiny-package" | Out-Null
+          Set-Content -Path "tiny-package/dummy.txt" -Value "hi"
+          $fail = 0
+          # (a) control: minimal valid script
+          Set-Content -Path "probe-control.iss" -Value @(
+            "[Setup]",
+            "AppName=Probe",
+            "AppVersion=0.0.1",
+            "DefaultDirName={autopf}\Probe",
+            "OutputDir=probe-out",
+            "OutputBaseFilename=probe-control") -Encoding ascii
+          & $iscc "probe-control.iss"
+          if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 1 }
+          # (b) line-spanning continuation inside a [Tasks] entry
+          Set-Content -Path "probe-span.iss" -Value @(
+            "[Setup]",
+            "AppName=Probe2",
+            "AppVersion=0.0.1",
+            "DefaultDirName={autopf}\Probe2",
+            "OutputDir=probe-out",
+            "OutputBaseFilename=probe-span",
+            "[Tasks]",
+            "Name: `"desktopicon`"; Description: `"Desktop icon`"; \",
+            "  GroupDescription: `"Additional icons:`"") -Encoding ascii
+          & $iscc "probe-span.iss"
+          if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 2 }
+          # (c) the real wizard script, syntax-only via the tiny root
           Copy-Item "desktop/hub/hub-setup.iss" "hub-setup.iss"
           $v = ($env:GITHUB_REF_NAME -replace '^till-v', '')
-          & $iscc "/DAppVersion=$v" "/DHubRoot=hub-package" "hub-setup.iss"
+          & $iscc "/DAppVersion=$v" "/DHubRoot=tiny-package" "hub-setup.iss"
+          if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 4 }
+          # (d) the real build, only if the script itself is proven
+          if ($fail -eq 0) {
+            & $iscc "/DAppVersion=$v" "/DHubRoot=hub-package" "hub-setup.iss"
+            if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 8 }
+          }
+          exit $fail
 
       - name: Upload hub package
         uses: actions/upload-artifact@v4
