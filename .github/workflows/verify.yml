@@ -125,9 +125,22 @@ jobs:
       - run: npm audit --prefix frontend --omit=dev --audit-level=high
         if: ${{ hashFiles('frontend/package-lock.json') != '' }}
 
+  # Staff web is an independent repo (frontend/ is gitignored here — see
+  # .gitignore). hashFiles is not allowed in job-level if (no workspace
+  # exists yet), so detection runs as a real job and gates the rest.
+  detect-frontend:
+    runs-on: ubuntu-latest
+    outputs:
+      has_frontend: ${{ steps.check.outputs.has_frontend }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: echo "has_frontend=$(test -f frontend/package-lock.json && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
   frontend:
     runs-on: ubuntu-latest
-    if: ${{ hashFiles('frontend/package-lock.json') != '' }}
+    needs: detect-frontend
+    if: needs.detect-frontend.outputs.has_frontend == 'true'
     defaults:
       run:
         working-directory: frontend
@@ -145,9 +158,9 @@ jobs:
 
   images:
     runs-on: ubuntu-latest
-    needs: [backend, backend-postgres, migration-roundtrip, dependency-security]
+    needs: [backend, backend-postgres, migration-roundtrip, dependency-security, detect-frontend]
     steps:
       - uses: actions/checkout@v4
       - run: docker build --tag superstore-api:verify backend
       - run: docker build --tag superstore-web:verify --build-arg NEXT_PUBLIC_API_URL=/edge-api --build-arg EDGE_API_UPSTREAM=http://api:8000 frontend
-        if: ${{ hashFiles('frontend/package-lock.json') != '' }}
+        if: needs.detect-frontend.outputs.has_frontend == 'true'
