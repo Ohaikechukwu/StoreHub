@@ -145,10 +145,12 @@ jobs:
       # --- Double-click installer wrapping the same package + install-hub.ps1 ---
       # Actions logs need sign-in to read, so this step encodes its diagnosis
       # in the process exit code (visible in check-run annotations):
-      #   bit0 (1): control probe failed  -> ISCC/environment problem
-      #   bit1 (2): spanning probe failed -> \ line-spanning illegal in sections
-      #   bit2 (4): wizard script failed against tiny-package -> .iss content bug
-      #   bit3 (8): wizard failed against the real hub-package -> packaging issue
+      #   20: ISCC.exe missing even after choco (image without preinstalled Inno)
+      #   bit0 (1): control probe persistently fails (trivial script!)
+      #   bit1 (2): \ line-spanning probe fails
+      #   bit2 (4): wizard script fails against tiny-package -> .iss content bug
+      #   bit3 (8): wizard fails against the real hub-package -> packaging issue
+      #   bit5 (32): control failed once then passed -> transient first-run issue
       # Exit 0 = wizard built normally.
       - name: Build hub setup wizard (Inno Setup)
         shell: pwsh
@@ -159,12 +161,13 @@ jobs:
             # chocolatey.org rate-limits GitHub runner IPs (instant 403/429),
             # so only reach for it when the image doesn't already have ISCC.
             choco install innosetup -y --no-progress
-            if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc after choco install" }
+            if (-not (Test-Path $iscc)) { exit 20 }
           }
           New-Item -ItemType Directory -Force -Path "tiny-package" | Out-Null
           Set-Content -Path "tiny-package/dummy.txt" -Value "hi"
           $fail = 0
-          # (a) control: minimal valid script
+          # (a) control: minimal valid script, run twice to tell a transient
+          # first-run hiccup (cold-exe Defender scan) from a persistent failure
           Set-Content -Path "probe-control.iss" -Value @(
             "[Setup]",
             "AppName=Probe",
@@ -172,8 +175,10 @@ jobs:
             "DefaultDirName={autopf}\Probe",
             "OutputDir=probe-out",
             "OutputBaseFilename=probe-control") -Encoding ascii
-          & $iscc "probe-control.iss"
-          if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 1 }
+          & $iscc "probe-control.iss"; $c1 = $LASTEXITCODE
+          & $iscc "probe-control.iss"; $c2 = $LASTEXITCODE
+          if ($c1 -ne 0 -and $c2 -eq 0) { $fail = $fail -bor 32 }
+          elseif ($c1 -ne 0) { $fail = $fail -bor 1 }
           # (b) line-spanning continuation inside a [Tasks] entry
           Set-Content -Path "probe-span.iss" -Value @(
             "[Setup]",
@@ -193,7 +198,8 @@ jobs:
           & $iscc "/DAppVersion=$v" "/DHubRoot=tiny-package" "hub-setup.iss"
           if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 4 }
           # (d) the real build, only if the script itself is proven
-          if ($fail -eq 0) {
+          # (gate on persistent bits only: 1|2|4; bit 32 is transient)
+          if (($fail -band 7) -eq 0) {
             & $iscc "/DAppVersion=$v" "/DHubRoot=hub-package" "hub-setup.iss"
             if ($LASTEXITCODE -ne 0) { $fail = $fail -bor 8 }
           }
