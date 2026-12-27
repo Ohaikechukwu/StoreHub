@@ -87,6 +87,11 @@ jobs:
         shell: pwsh
         env:
           NEXT_PUBLIC_API_URL: /edge-api
+          # next.config.mjs refuses to build the /edge-api proxy without an
+          # upstream; 8000 is the port install-hub.ps1 registers the API on.
+          # (Standalone re-evaluates the config at runtime too — the hub's
+          # service env must carry the same pair.)
+          EDGE_API_UPSTREAM: http://127.0.0.1:8000
           NEXT_PUBLIC_TENANT_KEY: "445f4627-78c0-4228-af85-b3cd85a13c41"
         run: |
           npm ci
@@ -95,10 +100,13 @@ jobs:
       - name: Assemble hub package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "hub-package/frontend" | Out-Null
-          Copy-Item -Recurse "frontend/.next/standalone" "hub-package/frontend/server"
-          Copy-Item -Recurse "frontend/.next/static" "hub-package/frontend/server/.next/static"
-          Copy-Item -Recurse "frontend/public" "hub-package/frontend/server/public"
+          # web\ layout matches install-hub.ps1: web\node.exe + web\server.js
+          New-Item -ItemType Directory -Force -Path "hub-package/web" | Out-Null
+          Copy-Item -Recurse "frontend/.next/standalone" "hub-package/web/server"
+          Copy-Item -Recurse "frontend/.next/static" "hub-package/web/server/.next/static"
+          Copy-Item -Recurse "frontend/public" "hub-package/web/server/public"
+          Copy-Item (Get-Command node.exe).Source "hub-package/web/node.exe"
+          Copy-Item "desktop/hub/install-hub.ps1" "hub-package/install-hub.ps1"
           Copy-Item "desktop/hub/START-HUB.ps1" "hub-package/START-HUB.ps1"
 
       - name: Upload hub package
