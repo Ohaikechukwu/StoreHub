@@ -222,8 +222,10 @@ jobs:
           git config user.name "ci-inno-log"
           git checkout -B ci-inno-log
           git add -f inno-log.txt
-          git commit -m "ISCC probe log (till-$($env:GITHUB_REF_NAME))"
-          git push origin ci-inno-log
+          git commit -m "ISCC probe log ($($env:GITHUB_REF_NAME))"
+          # The branch is recreated per run from a different tag commit, so
+          # remote and local histories diverge: force-push is required.
+          git push --force origin ci-inno-log
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::warning::inno-log push failed - check GITHUB_TOKEN contents:write"
           }
