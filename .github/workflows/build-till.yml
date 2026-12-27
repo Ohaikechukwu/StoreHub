@@ -13,11 +13,11 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
-      - uses: actions/setup-rust@v1
-        with:
-          rust-version: stable
+      # actions/setup-rust does not exist ("repository not found"); this is the
+      # maintained way to guarantee a stable toolchain on the runner.
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Build till shell
         working-directory: desktop/till
@@ -38,6 +38,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Staff web lives in its own repo (frontend/ is gitignored here — see
+      # .gitignore); check it out beside backend so the hub package can build it.
+      - name: Checkout staff web (SuperStore_UI-v1)
+        uses: actions/checkout@v4
+        with:
+          repository: Ohaikechukwu/SuperStore_UI-v1
+          ref: main
+          path: frontend
 
       # --- Portable PostgreSQL 16 binaries (Windows amd64) ---
       # zonky embedded-postgres binaries were removed from Maven Central (404 on
@@ -71,7 +80,7 @@ jobs:
       # --- Frontend (Next.js standalone build) ---
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Build staff web (standalone)
         working-directory: frontend
