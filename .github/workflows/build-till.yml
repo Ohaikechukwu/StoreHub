@@ -77,6 +77,34 @@ jobs:
           Copy-Item "backend/alembic.ini" "hub-package/backend/alembic.ini"
           Copy-Item "backend/requirements.txt" "hub-package/backend/requirements.txt"
 
+      # --- Portable Python 3.13 runtime for backend\venv ---
+      # install-hub.ps1 runs the API with backend\venv\python.exe, so the
+      # package must carry an interpreter. The embeddable distribution has a
+      # python313._pth that locks sys.path; rewrite it to enable site-packages,
+      # then install requirements with the runner's pip (same 3.13 ABI) into
+      # Lib\site-packages via --target.
+      - name: Stage portable Python for backend
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "hub-package/backend/venv/Lib/site-packages" | Out-Null
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip" -OutFile py-embed.zip
+          Expand-Archive -Path py-embed.zip -DestinationPath "hub-package/backend/venv" -Force
+          Set-Content -Path "hub-package/backend/venv/python313._pth" `
+            -Value @("python313.zip", ".", "Lib\site-packages", "import site") -Encoding ascii
+          python -m pip install -r backend/requirements.txt --target hub-package/backend/venv/Lib/site-packages
+          # Smoke-test the exact interpreter+packages the store will run —
+          # catches ._pth / site-packages wiring mistakes at build time.
+          $env:JWT_SECRET = "build-time-smoke-secret"
+          Push-Location "hub-package/backend"
+          & ".\venv\python.exe" -c "from app.main import app; print('portable backend venv OK')"
+          Pop-Location
+
+      - name: Fetch nssm service helper
+        shell: pwsh
+        run: |
+          choco install nssm -y --no-progress
+          Copy-Item (Get-Command nssm.exe).Source "hub-package/nssm.exe"
+
       # --- Frontend (Next.js standalone build) ---
       - uses: actions/setup-node@v4
         with:
