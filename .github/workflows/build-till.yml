@@ -36,6 +36,10 @@ jobs:
 
   build-hub:
     runs-on: windows-latest
+    # Default GITHUB_TOKEN contents permission is read-only on newer repos;
+    # pushing inno-log.txt to ci-inno-log needs write.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -219,7 +223,10 @@ jobs:
           git checkout -B ci-inno-log
           git add -f inno-log.txt
           git commit -m "ISCC probe log (till-$($env:GITHUB_REF_NAME))"
-          git push origin ci-inno-log || "log push failed (continuing)"
+          git push origin ci-inno-log
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::inno-log push failed - check GITHUB_TOKEN contents:write"
+          }
           exit $fail
 
       - name: Upload hub package
