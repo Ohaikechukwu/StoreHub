@@ -6,14 +6,6 @@
     "frontendDist": "../ui"
   },
   "app": {
-    "windows": [
-      {
-        "title": "StoreHub Till",
-        "width": 1280,
-        "height": 800,
-        "fullscreen": false
-      }
-    ],
     "security": {
       "csp": null
     },

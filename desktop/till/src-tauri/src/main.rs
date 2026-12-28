@@ -44,6 +44,25 @@ fn show_setup(app: &tauri::AppHandle) -> tauri::Result<()> {
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![set_hub_address, get_hub_address, launch_hub])
+        // The config declares no windows: tauri.conf.json must not auto-create
+        // one, because a config window without a url defaults to index.html,
+        // which this shell does not ship ("asset not found: index.html").
+        // Decide here instead: a saved, valid Hub address opens the Hub UI
+        // straight away; otherwise show the first-run setup page.
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let saved = load_hub_url(&handle).and_then(|raw| valid_hub(&raw));
+            match saved {
+                Some(url) => {
+                    tauri::WebviewWindowBuilder::new(&handle, "main", tauri::WebviewUrl::External(url))
+                        .title("StoreHub Till")
+                        .maximized(true)
+                        .build()?;
+                }
+                None => show_setup(&handle)?,
+            }
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running StoreHub Till");
 }

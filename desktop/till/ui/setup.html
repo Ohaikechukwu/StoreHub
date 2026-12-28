@@ -24,7 +24,6 @@
       if (window.__TAURI__ && window.__TAURI__.core) {
         invoke("get_hub_address").then((value) => { if (value) input.value = value; });
       }
-      document.getElementById("connect-btn")?.addEventListener("click", connect);
       function connect() {
         invoke("set_hub_address", { raw: input.value })
           .then(() => invoke("launch_hub", { raw: input.value }))
