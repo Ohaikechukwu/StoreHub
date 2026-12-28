@@ -42,6 +42,10 @@ fn show_setup(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 fn main() {
+    // WebView2 on some GPU drivers paints the window black; this flag is the
+    // standard workaround (no effect on non-Windows platforms).
+    #[cfg(windows)]
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-gpu");
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![set_hub_address, get_hub_address, launch_hub])
         // The config declares no windows: tauri.conf.json must not auto-create
